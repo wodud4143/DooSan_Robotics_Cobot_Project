@@ -37,14 +37,14 @@ pip3 install pymodbus==3.3.2
 ## 패키지 설치
 
 ```bash
-mkdir -p ~/ws_cobot_pjt/ws_edu/src
+mkdir -p ~/ws_cobot_pjt/ws_dsr/src
 
 # ahnisinc 공식 패키지
-cd ~/ws_cobot_pjt/ws_edu/src
+cd ~/ws_cobot_pjt/ws_dsr/src
 git clone https://github.com/ahnisinc/cobot_rg2
 
 # package.xml 의존성 자동 설치 (MoveIt2 등 누락 키 보강)
-cd ~/ws_cobot_pjt/ws_edu
+cd ~/ws_cobot_pjt/ws_dsr
 rosdep install -r --from-paths src --ignore-src --rosdistro $ROS_DISTRO -y
 ```
 
@@ -66,7 +66,7 @@ sudo usermod -aG docker $USER
 newgrp docker
 
 # 에뮬레이터 이미지 pull
-cd ~/ws_cobot_pjt/ws_edu/src/doosan-robot2
+cd ~/ws_cobot_pjt/ws_dsr/src/doosan-robot2
 chmod +x ./install_emulator.sh
 sudo ./install_emulator.sh
 ```
@@ -101,7 +101,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 ## 빌드
 
 ```bash
-cd ~/ws_cobot_pjt/ws_edu
+cd ~/ws_cobot_pjt/ws_dsr
 colcon build --symlink-install
 source install/setup.bash
 ```
@@ -113,7 +113,7 @@ source install/setup.bash
 환경 설정:
 
 ```bash
-source ~/ws_cobot_pjt/ws_edu/install/setup.bash
+source ~/ws_cobot_pjt/ws_dsr/install/setup.bash
 ```
 
 ### Virtual 모드 (시뮬레이션)
@@ -236,13 +236,6 @@ world
     │   ├── onrobot_rg_control
     │   ├── onrobot_rg_description
     │   └── onrobot_rg_msgs
-    ├── rg2
-    │   ├── m0609_rg2_bringup         # 커스텀 브링업 패키지
-    │   └── m0609_rg2_moveit
-    └── rokey
-        ├── package.xml
-        ├── resource
-        ├── rokey
-        ├── setup.cfg
-        └── setup.py
-```
+    └── rg2
+        ├── m0609_rg2_bringup         # 커스텀 브링업 패키지
+        └── m0609_rg2_moveit
