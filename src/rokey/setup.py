@@ -25,6 +25,7 @@ setup(
     entry_points={
         'console_scripts': [
             'simple_move = rokey.move:main',
+            'gear_drl2python = rokey.gear_drl2python:main',
         ],
     },
 )
