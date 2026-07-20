@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'simple_move = rokey.move:main',
             'F_3_drl_sun_gear = rokey.F_3_drl_sun_gear:main',
+            'plate_monitor = rokey.plate_monitor:main',
         ],
     },
 )
