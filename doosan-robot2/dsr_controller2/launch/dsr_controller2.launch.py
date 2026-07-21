@@ -12,13 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+
 from launch import LaunchDescription
-from launch.actions import RegisterEventHandler,DeclareLaunchArgument
+from launch.actions import RegisterEventHandler, DeclareLaunchArgument, LogInfo
 from launch.event_handlers import OnProcessExit
 from launch.substitutions import Command, FindExecutable, PathJoinSubstitution, LaunchConfiguration
 
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+
+# dsr_controller2's plugin library statically links Doosan's DRFL/DRCF SDK, and the
+# first dlopen() of it in the controller_manager process is slow enough to race the
+# load_controller service call, occasionally causing a spurious failure on the very
+# first spawn attempt. Retrying immediately succeeds because the library is already
+# loaded by then, so we auto-retry a bounded number of times instead of requiring a
+# manual re-run.
+ROBOT_CONTROLLER_SPAWNER_MAX_RETRIES = 5
 
 
 ARGUMENTS = [
@@ -107,13 +117,52 @@ def generate_launch_description():
         arguments=["joint_state_broadcaster", "--controller-manager", "/controller_manager"],
     )
 
-    robot_controller_spawner = Node(
-        package="controller_manager",
-        namespace=LaunchConfiguration('name'),
-        executable="spawner",
-        arguments=["dsr_controller2", "-c", "/controller_manager"],
+    def make_robot_controller_spawner():
+        return Node(
+            package="controller_manager",
+            namespace=LaunchConfiguration('name'),
+            executable="spawner",
+            arguments=["dsr_controller2", "-c", "/controller_manager"],
+        )
+
+    def retry_robot_controller_spawner(event, context, attempt):
+        if event.returncode == 0:
+            return None
+        if attempt > ROBOT_CONTROLLER_SPAWNER_MAX_RETRIES:
+            return [
+                LogInfo(
+                    msg=(
+                        f"dsr_controller2 spawner failed after "
+                        f"{ROBOT_CONTROLLER_SPAWNER_MAX_RETRIES} attempts, giving up."
+                    )
+                )
+            ]
+        new_spawner = make_robot_controller_spawner()
+        return [
+            LogInfo(
+                msg=(
+                    f"dsr_controller2 spawner exited with code {event.returncode}, "
+                    f"retrying (attempt {attempt}/{ROBOT_CONTROLLER_SPAWNER_MAX_RETRIES})..."
+                )
+            ),
+            new_spawner,
+            RegisterEventHandler(
+                OnProcessExit(
+                    target_action=new_spawner,
+                    on_exit=functools.partial(retry_robot_controller_spawner, attempt=attempt + 1),
+                )
+            ),
+        ]
+
+    robot_controller_spawner = make_robot_controller_spawner()
+
+    robot_controller_spawner_retry_handler = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=robot_controller_spawner,
+            on_exit=functools.partial(retry_robot_controller_spawner, attempt=1),
+        )
     )
-    
+
     joint_trajectory_controller_spawner = Node(
         package="controller_manager",
         namespace=LaunchConfiguration('name'),
@@ -158,6 +207,7 @@ def generate_launch_description():
         # joint_state_publisher_spawner,
         delay_rviz_after_joint_state_broadcaster_spawner,
         delay_robot_controller_spawner_after_joint_state_broadcaster_spawner,
+        robot_controller_spawner_retry_handler,
         # delay_robot_controller_spawner_after_joint_trajectory_controller_spawner,
     ]
 
