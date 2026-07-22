@@ -26,8 +26,10 @@ setup(
         'console_scripts': [
             'simple_move = rokey.move:main',
             'plate_monitor = rokey.plate_monitor:main',
+            'F_3_drl_sun_gear = rokey.F_3_drl_sun_gear:main',
             'plate_monitor_v2 = rokey.plate_monitor_v2:main',
             'plate_balance_controller = rokey.plate_balance_controller:main',
+            'plate_move = rokey.plate_move:main',
         ],
     },
 )
