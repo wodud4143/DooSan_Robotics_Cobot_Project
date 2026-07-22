@@ -730,6 +730,14 @@ class PlateBalanceGUI:
         # 날 수 있다. 이 플래그로 종료 시작과 동시에 재예약을 끊는다.
         self.closing = False
 
+        # closing 플래그는 콜백의 파이썬 로직만 막을 뿐, 이미 Tcl 이벤트 큐에
+        # 등록된 after() 타이머 자체는 취소하지 않는다. destroy() 시점에 그
+        # 타이머가 아직 남아있으면, 해제된 Tcl 커맨드 참조를 찾으려다
+        # "Tcl_Release couldn't find reference" 크래시로 이어질 수 있으므로
+        # job id를 기억해뒀다가 destroy 직전에 명시적으로 after_cancel한다.
+        self.poll_after_id: Optional[str] = None
+        self.drive_after_id: Optional[str] = None
+
         self.root.title("판 밸런스 컨트롤러")
         self.root.geometry("980x640")
         self.root.minsize(820, 520)
@@ -737,7 +745,7 @@ class PlateBalanceGUI:
         self.build_layout()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.after(GUI_POLL_MS, self.poll_ui_queue)
+        self.poll_after_id = self.root.after(GUI_POLL_MS, self.poll_ui_queue)
 
     def build_layout(self) -> None:
         self.root.columnconfigure(0, weight=3)
@@ -1262,6 +1270,7 @@ class PlateBalanceGUI:
         # rclpy가 외부에서 종료됐으면 여기서 감지해 창도 같이 닫는다.
         if not rclpy.ok():
             self.closing = True
+            self.cancel_pending_after()
             try:
                 self.root.destroy()
             except tk.TclError:
@@ -1275,7 +1284,24 @@ class PlateBalanceGUI:
         except queue.Empty:
             pass
 
-        self.root.after(GUI_POLL_MS, self.poll_ui_queue)
+        self.poll_after_id = self.root.after(GUI_POLL_MS, self.poll_ui_queue)
+
+    def cancel_pending_after(self) -> None:
+        """destroy() 전에 아직 Tcl 이벤트 큐에 남아있는 주기 타이머를 취소한다.
+
+        closing 플래그만으로는 콜백의 파이썬 로직만 막을 뿐, 이미 예약된
+        after() 타이머 자체는 그대로 남아 destroy() 이후 발화하면서
+        "Tcl_Release couldn't find reference" 크래시를 유발할 수 있다.
+        """
+        for attr in ("poll_after_id", "drive_after_id"):
+            job_id = getattr(self, attr)
+            if job_id is None:
+                continue
+            try:
+                self.root.after_cancel(job_id)
+            except (tk.TclError, ValueError):
+                pass
+            setattr(self, attr, None)
 
     def handle_ui_event(self, event: Dict[str, Any]) -> None:
         name = event["event"]
@@ -1359,6 +1385,7 @@ class PlateBalanceGUI:
         self.closing = True
         self.command_queue.put(("stop", None))
         self.command_queue.put(("shutdown", None))
+        self.cancel_pending_after()
         self.root.after(200, self.root.destroy)
 
 
@@ -1367,6 +1394,14 @@ class PlateBalanceGUI:
 # =============================================================================
 
 def main(args=None) -> None:
+    # rclpy.init() 이후 DSR_ROBOT2를 import하면 그 안에서 클라이언트/퍼블리셔/
+    # 구독을 수십 개 생성하면서 DDS 디스커버리 스레드들이 한꺼번에 바빠진다.
+    # 이 타이밍에 맞물려 tk.Tk()를 생성하면(Tcl 인터프리터 초기화가 그 동시
+    # 스레드 활동과 겹침) "Tcl_Release couldn't find reference" 크래시로 이어질
+    # 수 있다. 그래서 프로세스가 아직 조용한 시점, 즉 rclpy/DSR_ROBOT2보다
+    # 먼저 tk.Tk()를 만들어 이 레이스 윈도우를 원천적으로 피한다.
+    root = tk.Tk()
+
     rclpy.init(args=args)
 
     node = rclpy.create_node(NODE_NAME, namespace=ROBOT_ID)
@@ -1389,7 +1424,7 @@ def main(args=None) -> None:
     # after() 콜백으로 메인 스레드에서 주기 실행한다. 이렇게 하면 rclpy 스핀과
     # Tkinter(Tcl)가 같은(메인) 스레드에서만 돌아 "Tcl_Release couldn't find
     # reference" 크래시(Tcl 싱글스레드 위반으로 인한 레이스)가 원천 제거된다.
-    root = tk.Tk()
+    # (root 자체는 위에서 rclpy.init()보다 먼저 이미 생성해 뒀다.)
     gui = PlateBalanceGUI(
         root=root,
         command_queue=command_queue,
@@ -1403,6 +1438,7 @@ def main(args=None) -> None:
     def drive_backend() -> None:
         # 창이 닫히는 중이거나 rclpy가 종료됐거나 셧다운 명령을 받았으면
         # 더 스케줄하지 않고 백엔드를 정리한다.
+        gui.drive_after_id = None
         if gui.closing or not rclpy.ok() or not backend.running:
             try:
                 backend.stop()
@@ -1416,13 +1452,13 @@ def main(args=None) -> None:
             traceback.print_exc()
 
         try:
-            root.after(control_period_ms, drive_backend)
+            gui.drive_after_id = root.after(control_period_ms, drive_backend)
         except tk.TclError:
             # root가 이미 파괴된 뒤면 재예약이 실패할 수 있다 -> 조용히 종료.
             pass
 
     # mainloop가 시작된 뒤 첫 tick이 돌도록 예약한다.
-    root.after(0, drive_backend)
+    gui.drive_after_id = root.after(0, drive_backend)
 
     try:
         root.mainloop()
