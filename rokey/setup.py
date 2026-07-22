@@ -28,8 +28,11 @@ setup(
             'plate_monitor = rokey.plate_monitor:main',
             'F_3_drl_sun_gear = rokey.F_3_drl_sun_gear:main',
             'plate_monitor_v2 = rokey.plate_monitor_v2:main',
+            'plate_monitor_v3 = rokey.plate_monitor_v3:main',
             'plate_balance_controller = rokey.plate_balance_controller:main',
             'plate_move = rokey.plate_move:main',
+            'control_GUI = rokey.control_GUI:main',
+            'plate_pose_gui = rokey.plate_pose_invariant_gui:main',
         ],
     },
 )

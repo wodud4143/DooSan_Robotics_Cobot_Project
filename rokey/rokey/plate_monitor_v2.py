@@ -139,6 +139,76 @@ MEDIAN_PREFILTER_WINDOW = 5
 POSITION_OUTPUT_TIME_CONSTANT_Y_SEC = 0.12
 POSITION_OUTPUT_TIME_CONSTANT_Z_SEC = 0.30
 
+# GUI 슬라이더로 노출할 "New" 파이프라인 전처리 파라미터.
+# (속성명, 표시 라벨, 최소, 최대, 기본값, 표시 포맷, 설명)
+# Original(레거시) 판은 비교용으로 EXTERNAL_TORQUE_EMA_ALPHA를 고정값 그대로
+# 쓰므로 여기엔 포함하지 않는다.
+PREPROCESS_PARAM_SPECS = [
+    (
+        "external_torque_time_constant_sec",
+        "외력 토크 스무딩 시간상수",
+        0.02,
+        1.0,
+        EXTERNAL_TORQUE_TIME_CONSTANT_SEC,
+        "{:.3f} s",
+        "external torque(New 파이프라인) EMA 시간상수. 클수록 부드럽지만 "
+        "반응은 느려짐.",
+    ),
+    (
+        "joint_torque_ema_alpha",
+        "관절 토크 EMA α",
+        0.01,
+        1.0,
+        JOINT_TORQUE_EMA_ALPHA,
+        "{:.3f}",
+        "관절(joint) 토크 EMA 계수. 클수록 최신 값을 더 반영해 반응은 "
+        "빠르지만 노이즈도 더 남음.",
+    ),
+    (
+        "derivative_ema_alpha",
+        "미분(변화율) EMA α",
+        0.01,
+        1.0,
+        DERIVATIVE_EMA_ALPHA,
+        "{:.3f}",
+        "토크 변화율(미분) 스무딩 계수. 작을수록 미분 노이즈를 더 억제함.",
+    ),
+    (
+        "position_output_time_constant_y_sec",
+        "위치추정 Y 스무딩 시간상수",
+        0.02,
+        1.0,
+        POSITION_OUTPUT_TIME_CONSTANT_Y_SEC,
+        "{:.3f} s",
+        "estimated_y_mm 출력단 EMA 시간상수. 클수록 화면 움직임이 부드럽지만 "
+        "지연은 커짐.",
+    ),
+    (
+        "position_output_time_constant_z_sec",
+        "위치추정 Z 스무딩 시간상수",
+        0.02,
+        1.0,
+        POSITION_OUTPUT_TIME_CONSTANT_Z_SEC,
+        "{:.3f} s",
+        "estimated_z_mm 출력단 EMA 시간상수. Z는 약신호축이라 기본값이 Y보다 "
+        "큼.",
+    ),
+    (
+        "median_prefilter_window",
+        "이동중앙값 윈도우",
+        1,
+        15,
+        MEDIAN_PREFILTER_WINDOW,
+        "{:.0f} 샘플",
+        "스파이크 제거용 이동중앙값 필터 창 크기(샘플 수). 클수록 스파이크에 "
+        "강하지만 반응은 느려짐.",
+    ),
+]
+
+PREPROCESS_PARAM_NAMES = {
+    spec[0] for spec in PREPROCESS_PARAM_SPECS
+}
+
 EXTERNAL_TORQUE_NOISE_FLOOR_NM = 0.02
 
 MIN_CENTER_THRESHOLD_Z = 4.0
@@ -180,11 +250,11 @@ CALI_PRESET_DIR = Path(__file__).resolve().parent / "cali_preset"
 # 캘리브레이션 프리셋을 불러온 뒤 그 기준 joint 자세로 돌아가려는 실용적
 # 필요 때문에 이 기능 하나만 의도적 예외로 추가했다(2026-07-21). 반드시
 # 저속으로 움직이고, 사용 전 GUI에서 확인창을 거치도록 한다.
-REFERENCE_MOVE_VEL_DEG_S = 20.0
-REFERENCE_MOVE_ACC_DEG_S2 = 20.0
+# 2026-07-22: 실기에서 20 deg/s가 너무 빠르게 느껴져 5 deg/s로 하향.
+REFERENCE_MOVE_VEL_DEG_S = 5.0
+REFERENCE_MOVE_ACC_DEG_S2 = 5.0
 
 GUI_POLL_MS = 50
-GUI_HISTORY_SEC = 20.0
 
 DR_init.__dsr__id = ROBOT_ID
 DR_init.__dsr__model = ROBOT_MODEL
@@ -459,6 +529,23 @@ class PlatePositionBackend:
         self.center_threshold_z = MIN_CENTER_THRESHOLD_Z
         self.object_load_delta_norm_nm = math.nan
 
+        # 실시간 조정 가능한 전처리(필터) 파라미터. 기본값은 위 모듈 상수에서
+        # 가져오되, GUI 슬라이더에서 "set_param" 명령으로 실행 중 값을 바꿀 수
+        # 있다(set_param() 참고). New 파이프라인(주 상태값/New 판 시각화)에만
+        # 영향을 준다 — Original(레거시) 판은 비교용으로 고정 alpha를 그대로 쓴다.
+        self.external_torque_time_constant_sec = (
+            EXTERNAL_TORQUE_TIME_CONSTANT_SEC
+        )
+        self.joint_torque_ema_alpha = JOINT_TORQUE_EMA_ALPHA
+        self.derivative_ema_alpha = DERIVATIVE_EMA_ALPHA
+        self.position_output_time_constant_y_sec = (
+            POSITION_OUTPUT_TIME_CONSTANT_Y_SEC
+        )
+        self.position_output_time_constant_z_sec = (
+            POSITION_OUTPUT_TIME_CONSTANT_Z_SEC
+        )
+        self.median_prefilter_window = MEDIAN_PREFILTER_WINDOW
+
         self.direction_points: Dict[str, Dict[str, Any]] = {}
         self.position_model: Optional[PositionModel] = None
 
@@ -479,10 +566,13 @@ class PlatePositionBackend:
         self.center_enter_count = 0
         self.center_exit_count = 0
 
-        # 레거시(원본) 실시간 필터 상태 — "Original" 판 시각화 비교용
+        # New 파이프라인의 이동중앙값(스파이크 제거) 윈도우. 창 크기는 위
+        # self.median_prefilter_window로 조정하며, set_param()으로 바뀌면
+        # deque를 통째로 새로 만들어 maxlen을 갱신한다.
         self.raw_external_history: deque = deque(
-            maxlen=MEDIAN_PREFILTER_WINDOW,
+            maxlen=self.median_prefilter_window,
         )
+        # 레거시(원본) 실시간 필터 상태 — "Original" 판 시각화 비교용
         self.filtered_external_legacy: Optional[np.ndarray] = None
         self.legacy_center_latched = True
         self.legacy_center_enter_count = 0
@@ -1263,7 +1353,7 @@ class PlatePositionBackend:
         )
         new_external_alpha = time_constant_alpha(
             dt_for_filter,
-            EXTERNAL_TORQUE_TIME_CONSTANT_SEC,
+            self.external_torque_time_constant_sec,
         )
         self.filtered_external = ema_array(
             median_external,
@@ -1274,7 +1364,7 @@ class PlatePositionBackend:
         self.filtered_joint = ema_array(
             joint_raw,
             self.filtered_joint,
-            JOINT_TORQUE_EMA_ALPHA,
+            self.joint_torque_ema_alpha,
         )
 
         if (
@@ -1311,12 +1401,12 @@ class PlatePositionBackend:
         self.filtered_external_derivative = ema_array(
             external_derivative_raw,
             self.filtered_external_derivative,
-            DERIVATIVE_EMA_ALPHA,
+            self.derivative_ema_alpha,
         )
         self.filtered_joint_derivative = ema_array(
             joint_derivative_raw,
             self.filtered_joint_derivative,
-            DERIVATIVE_EMA_ALPHA,
+            self.derivative_ema_alpha,
         )
 
         self.previous_filtered_external = self.filtered_external.copy()
@@ -1407,11 +1497,11 @@ class PlatePositionBackend:
         ):
             alpha_y = time_constant_alpha(
                 dt_for_filter,
-                POSITION_OUTPUT_TIME_CONSTANT_Y_SEC,
+                self.position_output_time_constant_y_sec,
             )
             alpha_z = time_constant_alpha(
                 dt_for_filter,
-                POSITION_OUTPUT_TIME_CONSTANT_Z_SEC,
+                self.position_output_time_constant_z_sec,
             )
 
             if self.filtered_estimated_y is None:
@@ -2261,12 +2351,47 @@ class PlatePositionBackend:
                 f"실험 라벨 변경: {self.current_label}"
             )
 
+        elif name == "set_param":
+            self.set_param(
+                payload["name"],
+                payload["value"],
+            )
+
         elif name == "shutdown":
             self.running = False
 
         else:
             raise RuntimeError(
                 f"알 수 없는 명령: {name}"
+            )
+
+    def set_param(
+        self,
+        name: str,
+        value: float,
+    ) -> None:
+        if name not in PREPROCESS_PARAM_NAMES:
+            raise RuntimeError(
+                f"알 수 없는 전처리 파라미터: {name}"
+            )
+
+        if name == "median_prefilter_window":
+            window = max(
+                1,
+                int(round(value)),
+            )
+            self.median_prefilter_window = window
+            # maxlen은 생성 후 변경할 수 없어 기존 샘플을 유지한 채
+            # deque를 새로 만든다(창을 줄이면 오래된 샘플부터 잘려나간다).
+            self.raw_external_history = deque(
+                self.raw_external_history,
+                maxlen=window,
+            )
+        else:
+            setattr(
+                self,
+                name,
+                float(value),
             )
 
     # -------------------------------------------------------------------------
@@ -2431,6 +2556,26 @@ class PlatePositionBackend:
 
 
 # =============================================================================
+# GUI 색상 팔레트 (다크, 저채도 — 너무 밝지 않은 깔끔한 톤)
+# =============================================================================
+
+THEME_BG = "#0f172a"          # 창 배경
+THEME_PANEL = "#111827"       # 캔버스/패널 배경
+THEME_CARD = "#1e293b"        # 프레임/입력창/버튼 배경
+THEME_CARD_ALT = "#243043"    # 카드 위 강조 요소
+THEME_BORDER = "#334155"      # 테두리/구분선
+THEME_TEXT = "#e2e8f0"        # 기본 텍스트
+THEME_TEXT_MUTED = "#94a3b8"  # 보조 텍스트
+THEME_ACCENT = "#38bdf8"      # 주요 강조색(하늘색)
+THEME_ACCENT_ACTIVE = "#0ea5e9"
+THEME_SUCCESS = "#10b981"
+THEME_WARNING = "#f59e0b"
+THEME_DANGER = "#ef4444"
+THEME_DANGER_DARK = "#7f1d1d"
+THEME_DANGER_DARK_ACTIVE = "#991b1b"
+
+
+# =============================================================================
 # GUI
 # =============================================================================
 
@@ -2466,7 +2611,6 @@ class PlatePositionGUI:
             Dict[str, Any]
         ] = None
 
-        self.history: deque = deque()
         self.csv_path = ""
         self.model_path = ""
 
@@ -2509,6 +2653,8 @@ class PlatePositionGUI:
     # -------------------------------------------------------------------------
 
     def build_styles(self) -> None:
+        self.root.configure(background=THEME_BG)
+
         style = ttk.Style()
 
         try:
@@ -2517,35 +2663,124 @@ class PlatePositionGUI:
             pass
 
         style.configure(
+            ".",
+            background=THEME_BG,
+            foreground=THEME_TEXT,
+            fieldbackground=THEME_CARD,
+            bordercolor=THEME_BORDER,
+            darkcolor=THEME_CARD,
+            lightcolor=THEME_CARD,
+            troughcolor=THEME_PANEL,
+        )
+        style.configure(
+            "TFrame",
+            background=THEME_BG,
+        )
+        style.configure(
+            "TLabel",
+            background=THEME_BG,
+            foreground=THEME_TEXT,
+        )
+        style.configure(
+            "TLabelframe",
+            background=THEME_BG,
+            bordercolor=THEME_BORDER,
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background=THEME_BG,
+            foreground=THEME_TEXT_MUTED,
+            font=("Sans", 10, "bold"),
+        )
+        style.configure(
+            "TPanedwindow",
+            background=THEME_BG,
+        )
+        style.configure(
+            "TSeparator",
+            background=THEME_BORDER,
+        )
+        style.configure(
+            "TEntry",
+            fieldbackground=THEME_CARD,
+            foreground=THEME_TEXT,
+            insertcolor=THEME_TEXT,
+            bordercolor=THEME_BORDER,
+        )
+        style.configure(
+            "TScrollbar",
+            background=THEME_CARD,
+            troughcolor=THEME_PANEL,
+            bordercolor=THEME_BORDER,
+            arrowcolor=THEME_TEXT_MUTED,
+        )
+        style.configure(
+            "Horizontal.TScale",
+            background=THEME_BG,
+            troughcolor=THEME_PANEL,
+        )
+        style.configure(
+            "TButton",
+            background=THEME_CARD,
+            foreground=THEME_TEXT,
+            bordercolor=THEME_BORDER,
+            focuscolor=THEME_ACCENT,
+            padding=(6, 5),
+        )
+        style.map(
+            "TButton",
+            background=[
+                ("disabled", THEME_PANEL),
+                ("pressed", THEME_ACCENT_ACTIVE),
+                ("active", THEME_CARD_ALT),
+            ],
+            foreground=[
+                ("disabled", THEME_TEXT_MUTED),
+            ],
+        )
+
+        style.configure(
             "Title.TLabel",
             font=("Sans", 18, "bold"),
+            foreground=THEME_ACCENT,
         )
         style.configure(
             "Section.TLabel",
             font=("Sans", 12, "bold"),
+            foreground=THEME_TEXT,
         )
         style.configure(
             "MetricName.TLabel",
             font=("Sans", 10),
+            foreground=THEME_TEXT_MUTED,
         )
         style.configure(
             "MetricValue.TLabel",
             font=("Monospace", 13, "bold"),
+            foreground=THEME_ACCENT,
         )
         style.configure(
             "Status.TLabel",
             font=("Sans", 17, "bold"),
             anchor="center",
+            foreground=THEME_ACCENT,
         )
         style.configure(
             "Big.TButton",
             font=("Sans", 11, "bold"),
             padding=(8, 8),
         )
-        style.configure(
-            "Direction.TButton",
-            font=("Sans", 10, "bold"),
-            padding=(6, 6),
+        style.map(
+            "Big.TButton",
+            background=[
+                ("disabled", THEME_PANEL),
+                ("pressed", THEME_ACCENT_ACTIVE),
+                ("active", THEME_ACCENT),
+            ],
+            foreground=[
+                ("disabled", THEME_TEXT_MUTED),
+                ("active", "#0b1120"),
+            ],
         )
 
     # -------------------------------------------------------------------------
@@ -2711,7 +2946,7 @@ class PlatePositionGUI:
 
         self.plate_canvas_original = tk.Canvas(
             plate_frame,
-            background="#111827",
+            background=THEME_PANEL,
             highlightthickness=0,
         )
         self.plate_canvas_original.grid(
@@ -2727,7 +2962,7 @@ class PlatePositionGUI:
 
         self.plate_canvas_new = tk.Canvas(
             plate_frame,
-            background="#111827",
+            background=THEME_PANEL,
             highlightthickness=0,
         )
         self.plate_canvas_new.grid(
@@ -2806,41 +3041,8 @@ class PlatePositionGUI:
                     column=column,
                 )
 
-        # 히스토리
-        history_frame = ttk.LabelFrame(
-            left,
-            text="최근 Z 신호",
-            padding=6,
-        )
-        history_frame.grid(
-            row=3,
-            column=0,
-            sticky="nsew",
-            pady=(8, 0),
-        )
-        history_frame.rowconfigure(
-            0,
-            weight=1,
-        )
-        history_frame.columnconfigure(
-            0,
-            weight=1,
-        )
-
-        self.history_canvas = tk.Canvas(
-            history_frame,
-            background="#ffffff",
-            highlightthickness=0,
-        )
-        self.history_canvas.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-        )
-        self.history_canvas.bind(
-            "<Configure>",
-            lambda _event: self.draw_history(),
-        )
+        # 전처리 파라미터 (실시간 조정)
+        self.build_preprocess_panel(left, row=3)
 
         # 오른쪽: 기준 측정
         control_frame = ttk.LabelFrame(
@@ -2905,7 +3107,8 @@ class PlatePositionGUI:
             control_frame,
             text=(
                 f"위치 보정 (중심에서 {CALIBRATION_RADIUS_MM:.0f} mm)\n"
-                f"축 4방향 필수 · 대각 4방향은 Z 정확도 향상 권장"
+                f"축 4방향 필수 · 대각 4방향은 Z 정확도 향상 권장\n"
+                f"아래 원판에서 실제 위치에 해당하는 버튼을 누르십시오"
             ),
             style="Section.TLabel",
         ).grid(
@@ -2918,98 +3121,69 @@ class PlatePositionGUI:
         direction_definitions = [
             (
                 "Y_PLUS",
-                "+Y 60 mm",
+                "+Y",
                 +CALIBRATION_RADIUS_MM,
                 0.0,
-                "중심에서 Tool +Y 방향",
+                "중심에서 Tool +Y 방향, 60 mm",
             ),
             (
                 "Y_MINUS",
-                "-Y 60 mm",
+                "-Y",
                 -CALIBRATION_RADIUS_MM,
                 0.0,
-                "중심에서 Tool -Y 방향",
+                "중심에서 Tool -Y 방향, 60 mm",
             ),
             (
                 "Z_PLUS",
-                "+Z 60 mm",
+                "+Z",
                 0.0,
                 +CALIBRATION_RADIUS_MM,
-                "중심에서 Tool +Z 방향",
+                "중심에서 Tool +Z 방향, 60 mm",
             ),
             (
                 "Z_MINUS",
-                "-Z 60 mm",
+                "-Z",
                 0.0,
                 -CALIBRATION_RADIUS_MM,
-                "중심에서 Tool -Z 방향",
+                "중심에서 Tool -Z 방향, 60 mm",
             ),
             # 대각선 4점(반경 60mm, 45°). 각 성분 = 60/√2 ≈ 42.4mm.
             # Y/Z 커플링을 분리해 특히 Z 정확도를 높이기 위한 추가(선택) 점.
             # 모두 반경 60mm라 그리퍼(Z=-90mm)와 안전하게 떨어져 있다.
             (
                 "Y_PLUS_Z_PLUS",
-                "+Y+Z 60 mm",
+                "+Y\n+Z",
                 +CALIBRATION_RADIUS_MM / math.sqrt(2.0),
                 +CALIBRATION_RADIUS_MM / math.sqrt(2.0),
-                "중심에서 Tool +Y,+Z 대각",
+                "중심에서 Tool +Y,+Z 대각, 60 mm",
             ),
             (
                 "Y_PLUS_Z_MINUS",
-                "+Y-Z 60 mm",
+                "+Y\n-Z",
                 +CALIBRATION_RADIUS_MM / math.sqrt(2.0),
                 -CALIBRATION_RADIUS_MM / math.sqrt(2.0),
-                "중심에서 Tool +Y,-Z 대각",
+                "중심에서 Tool +Y,-Z 대각, 60 mm",
             ),
             (
                 "Y_MINUS_Z_PLUS",
-                "-Y+Z 60 mm",
+                "-Y\n+Z",
                 -CALIBRATION_RADIUS_MM / math.sqrt(2.0),
                 +CALIBRATION_RADIUS_MM / math.sqrt(2.0),
-                "중심에서 Tool -Y,+Z 대각",
+                "중심에서 Tool -Y,+Z 대각, 60 mm",
             ),
             (
                 "Y_MINUS_Z_MINUS",
-                "-Y-Z 60 mm",
+                "-Y\n-Z",
                 -CALIBRATION_RADIUS_MM / math.sqrt(2.0),
                 -CALIBRATION_RADIUS_MM / math.sqrt(2.0),
-                "중심에서 Tool -Y,-Z 대각",
+                "중심에서 Tool -Y,-Z 대각, 60 mm",
             ),
         ]
 
-        for index, (
-            name,
-            text,
-            y_mm,
-            z_mm,
-            description,
-        ) in enumerate(direction_definitions):
-            button = ttk.Button(
-                control_frame,
-                text=text,
-                style="Direction.TButton",
-                command=lambda n=name, y=y_mm, z=z_mm, d=description: (
-                    self.request_direction_capture(
-                        n,
-                        y,
-                        z,
-                        d,
-                    )
-                ),
-            )
-            button.grid(
-                row=3 + index // 2,
-                column=index % 2,
-                sticky="ew",
-                padx=(
-                    0 if index % 2 == 0 else 4,
-                    4 if index % 2 == 0 else 0,
-                ),
-                pady=3,
-            )
-            self.direction_buttons[
-                name
-            ] = button
+        self.build_direction_pad(
+            control_frame,
+            direction_definitions,
+        )
 
         self.model_button = ttk.Button(
             control_frame,
@@ -3082,10 +3256,12 @@ class PlatePositionGUI:
             control_frame,
             text="⚠ 저장된 joint로 이동",
             font=("Sans", 11, "bold"),
-            background="#7f1d1d",
+            background=THEME_DANGER_DARK,
             foreground="#ffffff",
-            activebackground="#991b1b",
+            activebackground=THEME_DANGER_DARK_ACTIVE,
             activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
             command=self.request_move_to_reference_posj,
         )
         self.move_to_posj_button.grid(
@@ -3213,9 +3389,9 @@ class PlatePositionGUI:
             canvas = tk.Canvas(
                 axis_frame,
                 height=22,
-                background="#f3f4f6",
+                background=THEME_PANEL,
                 highlightthickness=1,
-                highlightbackground="#d1d5db",
+                highlightbackground=THEME_BORDER,
             )
             canvas.grid(
                 row=index,
@@ -3369,6 +3545,13 @@ class PlatePositionGUI:
             wrap="word",
             state="disabled",
             font=("Monospace", 9),
+            background=THEME_PANEL,
+            foreground=THEME_TEXT,
+            insertbackground=THEME_TEXT,
+            highlightthickness=1,
+            highlightbackground=THEME_BORDER,
+            relief="flat",
+            bd=0,
         )
         self.log_text.grid(
             row=0,
@@ -3428,6 +3611,299 @@ class PlatePositionGUI:
             column=1,
             sticky="ew",
             padx=(3, 0),
+        )
+
+    def build_direction_pad(
+        self,
+        parent: ttk.Frame,
+        direction_definitions: List[
+            Tuple[str, str, float, float, str]
+        ],
+    ) -> None:
+        """8방향 보정 버튼을, 목록이 아니라 실제 판 위 위치에 맞춰 원판
+        모양으로 배치한다. draw_plate_variant()와 같은 좌표 규약(+Y는
+        오른쪽, +Z는 위쪽)을 써서 다른 화면의 위치 표시와 방향이 항상
+        일치하게 만든다."""
+        pad_size = 250
+        pad_center = pad_size / 2.0
+        pad_radius_px = pad_size * 0.34
+        pad_scale = pad_radius_px / CALIBRATION_RADIUS_MM
+
+        pad_canvas = tk.Canvas(
+            parent,
+            width=pad_size,
+            height=pad_size,
+            background=THEME_PANEL,
+            highlightthickness=0,
+        )
+        pad_canvas.grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            pady=(0, 6),
+        )
+
+        for ratio, dash in (
+            (1.0, ()),
+            (0.5, (4, 3)),
+        ):
+            radius = pad_radius_px * ratio
+            pad_canvas.create_oval(
+                pad_center - radius,
+                pad_center - radius,
+                pad_center + radius,
+                pad_center + radius,
+                outline=THEME_BORDER,
+                width=2 if ratio == 1.0 else 1,
+                dash=dash,
+            )
+
+        pad_canvas.create_line(
+            pad_center - pad_radius_px,
+            pad_center,
+            pad_center + pad_radius_px,
+            pad_center,
+            fill=THEME_BORDER,
+        )
+        pad_canvas.create_line(
+            pad_center,
+            pad_center - pad_radius_px,
+            pad_center,
+            pad_center + pad_radius_px,
+            fill=THEME_BORDER,
+        )
+
+        for x, y, text, anchor in (
+            (pad_center + pad_radius_px + 14, pad_center, "+Y", "w"),
+            (pad_center - pad_radius_px - 14, pad_center, "-Y", "e"),
+            (pad_center, pad_center - pad_radius_px - 10, "+Z", "s"),
+            (pad_center, pad_center + pad_radius_px + 10, "-Z", "n"),
+        ):
+            pad_canvas.create_text(
+                x,
+                y,
+                text=text,
+                fill=THEME_TEXT_MUTED,
+                anchor=anchor,
+                font=("Sans", 9, "bold"),
+            )
+
+        pad_canvas.create_oval(
+            pad_center - 4,
+            pad_center - 4,
+            pad_center + 4,
+            pad_center + 4,
+            fill=THEME_ACCENT,
+            outline="",
+        )
+        pad_canvas.create_text(
+            pad_center,
+            pad_center + 14,
+            text="중심(2)",
+            fill=THEME_TEXT_MUTED,
+            justify="center",
+            font=("Sans", 7),
+        )
+
+        for (
+            name,
+            text,
+            y_mm,
+            z_mm,
+            description,
+        ) in direction_definitions:
+            button = tk.Button(
+                pad_canvas,
+                text=text,
+                font=("Sans", 8, "bold"),
+                background=THEME_CARD,
+                foreground=THEME_TEXT,
+                activebackground=THEME_ACCENT,
+                activeforeground="#0b1120",
+                relief="flat",
+                bd=0,
+                width=3,
+                padx=2,
+                pady=1,
+                command=lambda n=name, y=y_mm, z=z_mm, d=description: (
+                    self.request_direction_capture(
+                        n,
+                        y,
+                        z,
+                        d,
+                    )
+                ),
+            )
+            pad_canvas.create_window(
+                pad_center + y_mm * pad_scale,
+                pad_center - z_mm * pad_scale,
+                window=button,
+            )
+            self.direction_buttons[name] = button
+
+    def build_preprocess_panel(
+        self,
+        parent: ttk.Frame,
+        row: int,
+    ) -> None:
+        """New 파이프라인 전처리(필터) 파라미터를 실시간으로 조정하는 슬라이더
+        패널. 슬라이더를 움직이면 즉시 set_param 명령이 백엔드로 나가 다음
+        샘플부터 반영되므로, 값을 바꾸면서 New 판 시각화가 어떻게 달라지는지
+        바로 눈으로 볼 수 있다."""
+        preprocess_frame = ttk.LabelFrame(
+            parent,
+            text="전처리 파라미터 (실시간 조정)",
+            padding=8,
+        )
+        preprocess_frame.grid(
+            row=row,
+            column=0,
+            sticky="nsew",
+            pady=(8, 0),
+        )
+        preprocess_frame.columnconfigure(
+            1,
+            weight=1,
+        )
+
+        self.preprocess_param_vars: Dict[str, tk.DoubleVar] = {}
+        self.preprocess_value_vars: Dict[str, tk.StringVar] = {}
+
+        for index, (
+            name,
+            label,
+            lo,
+            hi,
+            default,
+            fmt,
+            description,
+        ) in enumerate(PREPROCESS_PARAM_SPECS):
+            value_row = index * 2
+            desc_row = value_row + 1
+
+            ttk.Label(
+                preprocess_frame,
+                text=label,
+            ).grid(
+                row=value_row,
+                column=0,
+                sticky="w",
+                padx=(0, 8),
+                pady=(3, 0),
+            )
+
+            value_var = tk.StringVar(
+                value=fmt.format(default)
+            )
+            self.preprocess_value_vars[name] = value_var
+
+            scale_var = tk.DoubleVar(value=default)
+            self.preprocess_param_vars[name] = scale_var
+
+            scale = ttk.Scale(
+                preprocess_frame,
+                from_=lo,
+                to=hi,
+                orient=tk.HORIZONTAL,
+                variable=scale_var,
+                command=self.make_preprocess_param_callback(
+                    name,
+                    fmt,
+                    value_var,
+                ),
+            )
+            scale.grid(
+                row=value_row,
+                column=1,
+                sticky="ew",
+                pady=(3, 0),
+            )
+
+            ttk.Label(
+                preprocess_frame,
+                textvariable=value_var,
+                width=10,
+                anchor="e",
+            ).grid(
+                row=value_row,
+                column=2,
+                sticky="e",
+                padx=(8, 0),
+                pady=(3, 0),
+            )
+
+            ttk.Label(
+                preprocess_frame,
+                text=description,
+                foreground=THEME_TEXT_MUTED,
+                font=("Sans", 8),
+                wraplength=320,
+                justify="left",
+            ).grid(
+                row=desc_row,
+                column=0,
+                columnspan=3,
+                sticky="w",
+                padx=(0, 8),
+                pady=(0, 4),
+            )
+
+        ttk.Button(
+            preprocess_frame,
+            text="기본값 복원",
+            command=self.reset_preprocess_params,
+        ).grid(
+            row=len(PREPROCESS_PARAM_SPECS) * 2,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            pady=(6, 0),
+        )
+
+    def make_preprocess_param_callback(
+        self,
+        name: str,
+        fmt: str,
+        value_var: tk.StringVar,
+    ):
+        def callback(value_str: str) -> None:
+            value = float(value_str)
+            if name == "median_prefilter_window":
+                value = round(value)
+            value_var.set(fmt.format(value))
+            self.enqueue(
+                "set_param",
+                {
+                    "name": name,
+                    "value": value,
+                },
+            )
+
+        return callback
+
+    def reset_preprocess_params(self) -> None:
+        for (
+            name,
+            _label,
+            _lo,
+            _hi,
+            default,
+            fmt,
+            _description,
+        ) in PREPROCESS_PARAM_SPECS:
+            self.preprocess_param_vars[name].set(default)
+            self.preprocess_value_vars[name].set(
+                fmt.format(default)
+            )
+            self.enqueue(
+                "set_param",
+                {
+                    "name": name,
+                    "value": default,
+                },
+            )
+        self.append_log(
+            "전처리 파라미터를 기본값으로 복원했습니다."
         )
 
     # -------------------------------------------------------------------------
@@ -3981,26 +4457,8 @@ class PlatePositionGUI:
             + f" Hz (목표 {SAMPLE_HZ:.0f} Hz)"
         )
 
-        now = time.monotonic()
-        self.history.append(
-            (
-                now,
-                float(
-                    state["center_error_z"]
-                ),
-            )
-        )
-
-        while (
-            self.history
-            and now - self.history[0][0]
-            > GUI_HISTORY_SEC
-        ):
-            self.history.popleft()
-
         self.draw_plate()
         self.draw_axis_bars()
-        self.draw_history()
 
     # -------------------------------------------------------------------------
     # 판
@@ -4332,144 +4790,6 @@ class PlatePositionGUI:
                     f"{float(nm_values[index]):+.3f} Nm"
                 )
             )
-
-    # -------------------------------------------------------------------------
-    # 히스토리
-    # -------------------------------------------------------------------------
-
-    def draw_history(self) -> None:
-        canvas = self.history_canvas
-        canvas.delete("all")
-
-        width = max(
-            canvas.winfo_width(),
-            100,
-        )
-        height = max(
-            canvas.winfo_height(),
-            80,
-        )
-
-        left = 45
-        right = width - 10
-        top = 10
-        bottom = height - 24
-
-        canvas.create_rectangle(
-            left,
-            top,
-            right,
-            bottom,
-            outline="#d1d5db",
-        )
-
-        threshold = (
-            float(
-                self.latest_state[
-                    "center_error_z"
-                ]
-            )
-            if False
-            else 4.0
-        )
-
-        maximum_y = 8.0
-
-        if self.latest_state is not None:
-            maximum_y = max(
-                8.0,
-                float(
-                    self.latest_state[
-                        "center_error_z"
-                    ]
-                )
-                * 1.2,
-            )
-
-        def y_to_pixel(value: float) -> float:
-            ratio = min(
-                max(
-                    value / maximum_y,
-                    0.0,
-                ),
-                1.0,
-            )
-            return bottom - ratio * (
-                bottom - top
-            )
-
-        threshold_y = y_to_pixel(
-            threshold
-        )
-
-        canvas.create_line(
-            left,
-            threshold_y,
-            right,
-            threshold_y,
-            fill="#ef4444",
-            dash=(5, 3),
-        )
-        canvas.create_text(
-            left - 4,
-            threshold_y,
-            text=f"{threshold:.1f}",
-            anchor="e",
-            fill="#ef4444",
-        )
-
-        canvas.create_text(
-            left - 4,
-            top,
-            text=f"{maximum_y:.1f}",
-            anchor="e",
-            fill="#6b7280",
-        )
-        canvas.create_text(
-            left - 4,
-            bottom,
-            text="0",
-            anchor="e",
-            fill="#6b7280",
-        )
-
-        if len(self.history) < 2:
-            return
-
-        first_time = self.history[0][0]
-        last_time = self.history[-1][0]
-        time_span = max(
-            last_time - first_time,
-            1.0,
-        )
-
-        points = []
-
-        for timestamp, value in self.history:
-            x = (
-                left
-                + (
-                    timestamp - first_time
-                )
-                / time_span
-                * (right - left)
-            )
-            y = y_to_pixel(value)
-            points.extend([x, y])
-
-        canvas.create_line(
-            *points,
-            fill="#2563eb",
-            width=2,
-            smooth=True,
-        )
-
-        canvas.create_text(
-            (left + right) / 2.0,
-            height - 10,
-            text=f"최근 {GUI_HISTORY_SEC:.0f}초",
-            fill="#6b7280",
-        )
 
     # -------------------------------------------------------------------------
     # 버튼 상태

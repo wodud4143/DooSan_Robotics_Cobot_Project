@@ -699,6 +699,26 @@ class PlateBalanceBackend:
 
 
 # =============================================================================
+# GUI 색상 팔레트 (plate_monitor_v2.py와 동일한 다크 톤으로 통일)
+# =============================================================================
+
+THEME_BG = "#0f172a"
+THEME_PANEL = "#111827"
+THEME_CARD = "#1e293b"
+THEME_CARD_ALT = "#243043"
+THEME_BORDER = "#334155"
+THEME_TEXT = "#e2e8f0"
+THEME_TEXT_MUTED = "#94a3b8"
+THEME_ACCENT = "#38bdf8"
+THEME_ACCENT_ACTIVE = "#0ea5e9"
+THEME_SUCCESS = "#10b981"
+THEME_WARNING = "#f59e0b"
+THEME_DANGER = "#ef4444"
+THEME_DANGER_DARK = "#7f1d1d"
+THEME_DANGER_DARK_ACTIVE = "#991b1b"
+
+
+# =============================================================================
 # GUI
 # =============================================================================
 
@@ -742,10 +762,85 @@ class PlateBalanceGUI:
         self.root.geometry("980x640")
         self.root.minsize(820, 520)
 
+        self.build_styles()
         self.build_layout()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.poll_after_id = self.root.after(GUI_POLL_MS, self.poll_ui_queue)
+
+    def build_styles(self) -> None:
+        self.root.configure(background=THEME_BG)
+
+        style = ttk.Style()
+
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        style.configure(
+            ".",
+            background=THEME_BG,
+            foreground=THEME_TEXT,
+            fieldbackground=THEME_CARD,
+            bordercolor=THEME_BORDER,
+            darkcolor=THEME_CARD,
+            lightcolor=THEME_CARD,
+            troughcolor=THEME_PANEL,
+        )
+        style.configure("TFrame", background=THEME_BG)
+        style.configure(
+            "TLabel",
+            background=THEME_BG,
+            foreground=THEME_TEXT,
+        )
+        style.configure(
+            "TLabelframe",
+            background=THEME_BG,
+            bordercolor=THEME_BORDER,
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background=THEME_BG,
+            foreground=THEME_TEXT_MUTED,
+            font=("Sans", 10, "bold"),
+        )
+        style.configure(
+            "TScrollbar",
+            background=THEME_CARD,
+            troughcolor=THEME_PANEL,
+            bordercolor=THEME_BORDER,
+            arrowcolor=THEME_TEXT_MUTED,
+        )
+        style.configure(
+            "TButton",
+            background=THEME_CARD,
+            foreground=THEME_TEXT,
+            bordercolor=THEME_BORDER,
+            focuscolor=THEME_ACCENT,
+            padding=(6, 5),
+        )
+        style.map(
+            "TButton",
+            background=[
+                ("disabled", THEME_PANEL),
+                ("pressed", THEME_ACCENT_ACTIVE),
+                ("active", THEME_CARD_ALT),
+            ],
+            foreground=[
+                ("disabled", THEME_TEXT_MUTED),
+            ],
+        )
+        style.configure(
+            "Horizontal.TScale",
+            background=THEME_BG,
+            troughcolor=THEME_PANEL,
+        )
+        style.configure(
+            "Danger.Horizontal.TScale",
+            troughcolor=THEME_DANGER_DARK,
+            background=THEME_CARD,
+        )
 
     def build_layout(self) -> None:
         self.root.columnconfigure(0, weight=3)
@@ -759,7 +854,11 @@ class PlateBalanceGUI:
             pady=8,
         )
         self.banner_label.grid(row=0, column=0, columnspan=2, sticky="ew")
-        self.update_banner()
+        # 위젯 생성 직후 같은 콜스택에서 바로 .configure()하면 Tcl 8.6.12의
+        # 변수-트레이스 재진입 버그로 "Tcl_Release couldn't find reference"
+        # 크래시가 날 수 있다(실측 확인됨). after_idle로 한 틱 늦춰서 위젯
+        # 생성과 분리한다.
+        self.root.after_idle(self.update_banner)
 
         button_frame = ttk.Frame(self.root, padding=10)
         button_frame.grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -788,7 +887,7 @@ class PlateBalanceGUI:
             command=self.request_toggle_dry_run,
         )
         self.dry_run_button.grid(row=0, column=2, sticky="ew", padx=(4, 0))
-        self.update_dry_run_button()
+        self.root.after_idle(self.update_dry_run_button)
 
         # 왼쪽 = 조정 가능한 것들 (게인/한계/속도), 오른쪽 = 현재 상태 (읽기 전용 + 기울기 시각화)
         left_column = ttk.Frame(self.root)
@@ -848,7 +947,7 @@ class PlateBalanceGUI:
             ttk.Label(
                 gain_frame,
                 text=description,
-                foreground="#6b7280",
+                foreground=THEME_TEXT_MUTED,
                 font=("Sans", 8),
                 wraplength=360,
                 justify="left",
@@ -885,11 +984,12 @@ class PlateBalanceGUI:
             textvariable=self.safety_var,
             font=("Sans", 11, "bold"),
             anchor="w",
+            background=THEME_BG,
         )
         self.safety_label.grid(
             row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8)
         )
-        self.update_safety_indicator()
+        self.root.after_idle(self.update_safety_indicator)
 
         self.status_vars: Dict[str, tk.StringVar] = {}
         rows = [
@@ -927,6 +1027,13 @@ class PlateBalanceGUI:
             wrap="word",
             state="disabled",
             font=("Monospace", 9),
+            background=THEME_PANEL,
+            foreground=THEME_TEXT,
+            insertbackground=THEME_TEXT,
+            highlightthickness=1,
+            highlightbackground=THEME_BORDER,
+            relief="flat",
+            bd=0,
         )
         self.log_text.grid(row=0, column=0, sticky="nsew")
 
@@ -948,7 +1055,7 @@ class PlateBalanceGUI:
         self.tilt_canvas = tk.Canvas(
             gauge_frame,
             height=260,
-            background="#111827",
+            background=THEME_PANEL,
             highlightthickness=0,
         )
         self.tilt_canvas.grid(row=0, column=0, sticky="nsew")
@@ -1000,7 +1107,7 @@ class PlateBalanceGUI:
 
         canvas.create_polygon(
             rim_points,
-            fill="#1f2937",
+            fill=THEME_CARD,
             outline="#4b5563",
             width=2,
             smooth=True,
@@ -1064,8 +1171,8 @@ class PlateBalanceGUI:
 
         outer = tk.Frame(
             parent,
-            background="#7f1d1d",
-            highlightbackground="#f59e0b",
+            background=THEME_DANGER_DARK,
+            highlightbackground=THEME_WARNING,
             highlightthickness=2,
         )
         outer.grid(row=row, column=0, sticky="ew", pady=(10, 0))
@@ -1074,7 +1181,7 @@ class PlateBalanceGUI:
         header = tk.Label(
             outer,
             text="⚠ 로봇 관절 속도 상한 — 직접 물리적 속도입니다",
-            background="#7f1d1d",
+            background=THEME_DANGER_DARK,
             foreground="#ffffff",
             font=("Sans", 11, "bold"),
             anchor="w",
@@ -1090,7 +1197,7 @@ class PlateBalanceGUI:
                 "값을 올리기 전엔 반드시 DRY_RUN으로 먼저 확인하고,\n"
                 "실기에서는 항상 비상정지에 손을 올린 채로 조정하세요."
             ),
-            background="#7f1d1d",
+            background=THEME_DANGER_DARK,
             foreground="#fecaca",
             font=("Sans", 9),
             justify="left",
@@ -1099,14 +1206,14 @@ class PlateBalanceGUI:
         )
         caution.grid(row=1, column=0, sticky="ew", pady=(0, 6))
 
-        body = tk.Frame(outer, background="#1f2937")
+        body = tk.Frame(outer, background=THEME_CARD)
         body.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 6))
         body.columnconfigure(1, weight=1)
 
         tk.Label(
             body,
             text=label,
-            background="#1f2937",
+            background=THEME_CARD,
             foreground="#ffffff",
         ).grid(row=0, column=0, sticky="w", padx=(4, 8), pady=(6, 0))
 
@@ -1115,13 +1222,6 @@ class PlateBalanceGUI:
 
         scale_var = tk.DoubleVar(value=default)
         self.param_vars[name] = scale_var
-
-        style = ttk.Style()
-        style.configure(
-            "Danger.Horizontal.TScale",
-            troughcolor="#7f1d1d",
-            background="#1f2937",
-        )
 
         scale = ttk.Scale(
             body,
@@ -1137,7 +1237,7 @@ class PlateBalanceGUI:
         tk.Label(
             body,
             textvariable=value_var,
-            background="#1f2937",
+            background=THEME_CARD,
             foreground="#fbbf24",
             font=("Monospace", 10, "bold"),
             width=10,
@@ -1147,7 +1247,7 @@ class PlateBalanceGUI:
         tk.Label(
             body,
             text=description,
-            background="#1f2937",
+            background=THEME_CARD,
             foreground="#fca5a5",
             font=("Sans", 8),
             wraplength=360,
@@ -1194,7 +1294,7 @@ class PlateBalanceGUI:
             bg = "#065f46"
         else:
             text = "🔴 실제 모션 전송 모드 — 로봇이 실제로 움직입니다"
-            bg = "#7f1d1d"
+            bg = THEME_DANGER_DARK
 
         self.banner_label.configure(text=text, background=bg)
 
@@ -1255,7 +1355,13 @@ class PlateBalanceGUI:
             color = "#9ca3af"
 
         self.safety_var.set(text)
-        self.safety_label.configure(foreground=color)
+        # safety_var.set() 직후 같은 위젯에 바로 foreground(색상) configure를
+        # 호출하면 Tcl 8.6.12에서 "Tcl_Release couldn't find reference" 크래시가
+        # 100% 재현됨(실측 확인). set()과 색상 configure를 서로 다른 이벤트
+        # 루프 틱으로 분리해서 이 조합을 피한다.
+        self.root.after_idle(
+            lambda c=color: self.safety_label.configure(foreground=c)
+        )
 
     # -------------------------------------------------------------------------
     # UI 큐
