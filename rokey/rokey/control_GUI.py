@@ -76,10 +76,12 @@ import numpy as np
 
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 
 from dsr_msgs2.srv import (
     MoveJoint,
+    MoveLine,
     MoveStop,
     GetToolForce,
     GetCurrentPosx,
@@ -87,6 +89,22 @@ from dsr_msgs2.srv import (
     GetRobotState,
 )
 from dsr_msgs2.msg import ServolStream
+
+# OnRobot RG2 gripper is driven over a ROS service (see plate_move.py). Guard the
+# import so the GUI still runs if the onrobot messages are not built.
+try:
+    from onrobot_rg_msgs.srv import SetCommand
+    _HAVE_GRIPPER_SRV = True
+except ImportError:
+    SetCommand = None
+    _HAVE_GRIPPER_SRV = False
+
+GRIPPER_SERVICE = '/onrobot/sendCommand'
+
+# Manual rotation-jog rate. The balancing tilt limits (max_tilt_vel_dps ~0.2)
+# are far too slow for hand jogging, so discrete Rx/Ry/Rz jogs use these.
+JOG_ROT_VEL_DPS = 20.0
+JOG_ROT_ACC_DPS2 = 40.0
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -98,7 +116,7 @@ import tkinter.font as tkfont
 # --------------------------------------------------------------------------------
 
 DEFAULT_NAMESPACE = 'dsr01'
-CONTROL_LOOP_HZ = 50.0                 # fixed, safety-critical loop rate (not GUI-adjustable)
+CONTROL_LOOP_HZ = 10.0                 # balancing/ServolStream loop; manual moveL is event-driven
 GUI_REFRESH_HZ = 30.0
 POSE_POLL_HZ = 10.0                    # current task/joint pose refresh rate (decoupled from sample_hz)
 ROBOT_STATUS_POLL_HZ = 2.0             # slow poll for system/get_robot_state
@@ -196,10 +214,9 @@ class SafetyLimits:
     no_ball_fx_n: float = 0.12          # |Fx| (plate-normal force) threshold for ball-present detection
     departure_hold_s: float = 0.6      # sustained no-ball duration before declaring departure
     comm_timeout_s: float = 1.0
-    # Conservative real-robot defaults.  These limit the commanded TCP trajectory;
-    # the GUI can raise them deliberately when commissioning is complete.
-    max_lin_vel_mms: float = 1.0
-    max_lin_acc_mms2: float = 2.0
+    # Manual moveL defaults: clearly visible while remaining moderate for setup.
+    max_lin_vel_mms: float = 20.0
+    max_lin_acc_mms2: float = 50.0
     max_tilt_vel_dps: float = 0.2
     max_tilt_acc_dps2: float = 0.4
     joint_move_vel_dps: float = 5.0
@@ -218,7 +235,9 @@ class ControlParams:
     auto_search_enabled: bool = False
     auto_search_gain: float = 0.0006
     max_auto_bias_deg: float = 3.0
-    balancing_enabled: bool = True
+    # Disabled by default. It must never start automatically when the HMI is
+    # opened for manual TCP positioning or A/B capture.
+    balancing_enabled: bool = False
 
 
 @dataclass
@@ -641,7 +660,7 @@ class SharedState:
     def __init__(self):
         self._lock = threading.RLock()
         self.connected = False
-        self.dry_run = True
+        self.dry_run = False
         self.robot_state_code = -1
         self.busy_discrete_move = False
 
@@ -717,7 +736,6 @@ class BallBalanceNode(Node):
     def __init__(self):
         super().__init__('ball_balance_node')
         self.declare_parameter('robot_namespace', DEFAULT_NAMESPACE)
-        self.declare_parameter('dry_run_default', True)
         self.ns = self.get_parameter('robot_namespace').get_parameter_value().string_value or DEFAULT_NAMESPACE
 
         self.physical = PhysicalParams()
@@ -728,7 +746,9 @@ class BallBalanceNode(Node):
         self.home_joints_deg = list(DEFAULT_HOME_JOINTS_DEG)
 
         self.shared = SharedState()
-        self.shared.dry_run = bool(self.get_parameter('dry_run_default').get_parameter_value().bool_value)
+        # The operator HMI controls the physical robot only. Simulation can no
+        # longer be selected accidentally from the GUI.
+        self.shared.dry_run = False
 
         self._wrench_gates = [OutlierGate() for _ in range(6)]  # Fx,Fy,Fz,Mx,My,Mz
         self._ma_x, self._ma_y = MovingAverage(), MovingAverage()
@@ -757,13 +777,23 @@ class BallBalanceNode(Node):
         self._last_posx_ok_t = time.time()
         self._active_sample_hz = self.filters.sample_hz
         self._requested_ns: Optional[str] = None
+        # Motion output is opt-in. The simplified HMI's START button enables
+        # streaming; STOP/E-STOP disable it immediately.
+        self.motion_enabled = False
 
         self.cli_move_joint = self.create_client(MoveJoint, f'/{self.ns}/motion/move_joint')
+        self.cli_move_line = self.create_client(MoveLine, f'/{self.ns}/motion/move_line')
         self.cli_move_stop = self.create_client(MoveStop, f'/{self.ns}/motion/move_stop')
         self.cli_get_tool_force = self.create_client(GetToolForce, f'/{self.ns}/aux_control/get_tool_force')
         self.cli_get_posx = self.create_client(GetCurrentPosx, f'/{self.ns}/aux_control/get_current_posx')
         self.cli_get_posj = self.create_client(GetCurrentPosj, f'/{self.ns}/aux_control/get_current_posj')
         self.cli_get_robot_state = self.create_client(GetRobotState, f'/{self.ns}/system/get_robot_state')
+        # OnRobot gripper service lives outside the /dsr01 namespace, so it is
+        # namespace-independent and created only once here.
+        self.cli_gripper = (
+            self.create_client(SetCommand, GRIPPER_SERVICE)
+            if _HAVE_GRIPPER_SRV else None
+        )
 
         # dsr_controller2.cpp subscribes with create_subscription<ServolStream>("servol_stream",
         # 20, ...) -- a plain-integer QoS arg, which resolves to rclcpp's default RELIABLE +
@@ -795,6 +825,7 @@ class BallBalanceNode(Node):
         the ROS2 connection itself, not just parameters, to be GUI-editable)."""
         self.ns = ns or DEFAULT_NAMESPACE
         self.cli_move_joint = self.create_client(MoveJoint, f'/{self.ns}/motion/move_joint')
+        self.cli_move_line = self.create_client(MoveLine, f'/{self.ns}/motion/move_line')
         self.cli_move_stop = self.create_client(MoveStop, f'/{self.ns}/motion/move_stop')
         self.cli_get_tool_force = self.create_client(GetToolForce, f'/{self.ns}/aux_control/get_tool_force')
         self.cli_get_posx = self.create_client(GetCurrentPosx, f'/{self.ns}/aux_control/get_current_posx')
@@ -1056,6 +1087,15 @@ class BallBalanceNode(Node):
         t = time.time()
         dt = 1.0 / CONTROL_LOOP_HZ
 
+        if not self.motion_enabled:
+            return
+
+        # Manual XYZ jog is issued as one relative MoveLine service request per
+        # button click.  ServolStream is reserved for the balancing controller;
+        # publishing both command types would make them fight over the robot.
+        if not self.control.balancing_enabled:
+            return
+
         if snap['dry_run'] and self._reference_task_pose is None:
             self._reference_task_pose = np.zeros(6)
             self._reference_joint_pose = np.array(self.home_joints_deg, dtype=float)
@@ -1154,6 +1194,7 @@ class BallBalanceNode(Node):
     # ------------------------------------------------------------ GUI-facing commands
 
     def cmd_estop(self):
+        self.motion_enabled = False
         self.shared.update(estop_active=True)
         self.shared.add_alert('error', 'E-STOP engaged')
         if not self.shared.dry_run and self.cli_move_stop.service_is_ready():
@@ -1170,11 +1211,41 @@ class BallBalanceNode(Node):
         self._slew.reset(self._commanded_pose)
         self.shared.add_alert('info', 'E-STOP cleared')
 
+    def cmd_start_motion(self):
+        snap = self.shared.snapshot()
+        if snap['estop_active']:
+            self.shared.add_alert('error', 'E-STOP을 먼저 해제하세요')
+            return
+        if not snap['dry_run'] and not snap['connected']:
+            self.shared.add_alert('error', '로봇이 연결되지 않아 START할 수 없습니다')
+            return
+        self.manual.x_mm = self.manual.y_mm = self.manual.z_mm = 0.0
+        self.manual.rx_deg = self.manual.ry_deg = self.manual.rz_deg = 0.0
+        # The simplified HMI START button arms manual TCP jog only. Automatic
+        # balancing is a separate experiment and must not alter the taught pose.
+        self.control.balancing_enabled = False
+        self._reference_task_pose = None
+        self.motion_enabled = True
+        self.shared.add_alert(
+            'info',
+            'MANUAL moveL START -- XYZ 버튼은 DR_BASE 기준 상대 직선이동',
+        )
+
+    def cmd_stop_motion(self):
+        self.motion_enabled = False
+        if not self.shared.dry_run and self.cli_move_stop.service_is_ready():
+            req = MoveStop.Request()
+            safe_set(req, stop_mode=2)  # DR_SSTOP: controlled soft stop
+            self.cli_move_stop.call_async(req)
+        self.shared.add_alert('warn', 'Motion STOP -- 현재 위치를 유지합니다')
+
     def cmd_zero(self):
         self.shared.update(zero_bias=self._last_raw_wrench.copy())
         self.shared.add_alert('info', 'Zeroing applied (no-ball baseline captured)')
 
     def cmd_set_dry_run(self, enabled: bool):
+        self.motion_enabled = False
+        self.control.balancing_enabled = False
         self.shared.update(dry_run=enabled)
         self._reference_task_pose = None
         self._reference_joint_pose = None
@@ -1243,6 +1314,126 @@ class BallBalanceNode(Node):
                  time=0.0, radius=0.0, mode=0, blend_type=0, sync_type=0)
         fut = self.cli_move_joint.call_async(req)
         fut.add_done_callback(self._on_discrete_move_done)
+
+    def cmd_jog_task(self, axis: int, distance: float):
+        """Jog the active TCP once along a DR_BASE axis using relative moveL.
+
+        Axes 0/1/2 are X/Y/Z translation (mm); 3/4/5 are Rx/Ry/Rz rotation (deg).
+        """
+        snap = self.shared.snapshot()
+        axis_names = ('X', 'Y', 'Z', 'Rx', 'Ry', 'Rz')
+        axis_units = ('mm', 'mm', 'mm', 'deg', 'deg', 'deg')
+        if axis not in range(6):
+            self.shared.add_alert('error', f'Invalid task axis: {axis}')
+            return
+        if not self.motion_enabled:
+            self.shared.add_alert('warn', 'START를 누른 뒤 수동 이동을 사용하세요')
+            return
+        if snap['estop_active']:
+            self.shared.add_alert('error', 'E-STOP을 먼저 해제하세요')
+            return
+        if self._pending_discrete_move:
+            self.shared.add_alert('warn', '이전 moveL 동작이 끝날 때까지 기다리세요')
+            return
+
+        axis_name = axis_names[axis]
+        unit = axis_units[axis]
+        if snap['dry_run']:
+            simulated = np.array(snap['task_pose'], dtype=float)
+            simulated[axis] += float(distance)
+            self.shared.update(task_pose=simulated)
+            self.shared.add_alert(
+                'info',
+                f'[DRY-RUN] moveL REL/DR_BASE {axis_name} {distance:+.1f} {unit}',
+            )
+            return
+        if not snap['connected']:
+            self.shared.add_alert('error', '로봇이 연결되지 않아 moveL을 실행할 수 없습니다')
+            return
+        if not self.cli_move_line.service_is_ready():
+            self.shared.add_alert('error', 'motion/move_line service not available')
+            return
+
+        target = [0.0] * 6
+        target[axis] = float(distance)
+        req = MoveLine.Request()
+        safe_set(
+            req,
+            pos=target,
+            vel=[
+                float(self.safety.max_lin_vel_mms),
+                # Rotation jog needs a usable angular rate, not the tiny
+                # balancing tilt limit; harmless for pure-translation jogs.
+                JOG_ROT_VEL_DPS,
+            ],
+            acc=[
+                float(self.safety.max_lin_acc_mms2),
+                JOG_ROT_ACC_DPS2,
+            ],
+            time=0.0,
+            radius=0.0,
+            ref=0,          # DR_BASE
+            mode=1,         # DR_MV_MOD_REL
+            blend_type=0,
+            sync_type=0,
+        )
+        self._pending_discrete_move = True
+        self.shared.update(busy_discrete_move=True)
+        self.shared.add_alert(
+            'info',
+            f'moveL command: REL/DR_BASE {axis_name} {distance:+.1f} {unit}',
+        )
+        fut = self.cli_move_line.call_async(req)
+        fut.add_done_callback(self._on_discrete_move_done)
+
+    def cmd_jog_joint6(self, delta_deg: float):
+        """Rotate the gripper by jogging joint 6 relative to the current pose."""
+        if not self.motion_enabled:
+            self.shared.add_alert('warn', 'START를 누른 뒤 그리퍼 회전을 사용하세요')
+            return
+        current = np.array(self.shared.joint_pose, dtype=float)
+        if current.shape[0] < 6:
+            self.shared.add_alert('error', '현재 조인트 값을 읽을 수 없습니다')
+            return
+        target = current.copy()
+        target[5] += float(delta_deg)
+        self.shared.add_alert('info', f'그리퍼 회전 J6 {delta_deg:+.1f} deg')
+        self.cmd_jog_joints(target.tolist())
+
+    def cmd_gripper(self, command: str):
+        """Open ('o') or close ('c') the OnRobot gripper via its ROS service."""
+        label = '열기' if command == 'o' else '닫기'
+        snap = self.shared.snapshot()
+        if snap['dry_run']:
+            self.shared.add_alert('info', f'[DRY-RUN] 그리퍼 {label}')
+            return
+        if self.cli_gripper is None:
+            self.shared.add_alert(
+                'error', 'onrobot_rg_msgs 미설치: 그리퍼 서비스 사용 불가'
+            )
+            return
+        if not self.cli_gripper.service_is_ready():
+            self.shared.add_alert(
+                'error',
+                f"그리퍼 서비스 '{GRIPPER_SERVICE}' 없음 "
+                '(onrobot_rg_control 실행 확인)',
+            )
+            return
+        req = SetCommand.Request()
+        req.command = command
+        self.shared.add_alert('info', f'그리퍼 {label} 명령')
+        fut = self.cli_gripper.call_async(req)
+
+        def _done(f):
+            try:
+                resp = f.result()
+                ok = safe_get(resp, 'success', default=True)
+                if not ok:
+                    self.shared.add_alert('error', f'그리퍼 {label} 실패')
+            except Exception as exc:
+                self.shared.add_alert('error', f'그리퍼 {label} 예외: {exc}')
+
+        fut.add_done_callback(_done)
 
     def _on_discrete_move_done(self, fut):
         self._pending_discrete_move = False
@@ -2140,7 +2331,694 @@ class App(tk.Tk):
         self.after(int(1000 / GUI_REFRESH_HZ), self._refresh)
 
     def _on_close(self):
-        self.node.cmd_estop()
+        self.node.cmd_stop_motion()
+        self.destroy()
+
+
+# --------------------------------------------------------------------------------
+# Simplified operator HMI
+# --------------------------------------------------------------------------------
+
+class SimpleHMI(tk.Tk):
+    """Compact one-screen HMI based on docs/hmi-features.md."""
+
+    def __init__(self, node: BallBalanceNode):
+        super().__init__()
+        self.node = node
+        self.path_positions = []
+        self._last_alert_count = -1
+
+        self.title('M0609 OPERATOR HMI')
+        self.geometry('1180x760')
+        self.minsize(980, 680)
+        self.configure(bg=BMW['canvas'])
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+
+        self._configure_style()
+        self._build_header()
+        self._build_body()
+        self._build_log()
+        self.after(100, self._refresh)
+
+    def _configure_style(self):
+        style = ttk.Style(self)
+        style.theme_use('clam')
+        style.configure(
+            '.',
+            background=BMW['canvas'],
+            foreground=BMW['body'],
+            font=('DejaVu Sans', 10),
+        )
+        style.configure('TFrame', background=BMW['canvas'])
+        style.configure(
+            'TLabelframe',
+            background=BMW['surface'],
+            foreground=BMW['white'],
+            bordercolor=BMW['hairline'],
+        )
+        style.configure(
+            'TLabelframe.Label',
+            background=BMW['surface'],
+            foreground=BMW['white'],
+            font=('DejaVu Sans', 10, 'bold'),
+        )
+        style.configure(
+            'TLabel',
+            background=BMW['surface'],
+            foreground=BMW['body'],
+        )
+        style.configure(
+            'TButton',
+            background=BMW['elevated'],
+            foreground=BMW['white'],
+            padding=(10, 7),
+        )
+        style.map('TButton', background=[('active', BMW['hairline'])])
+        style.configure(
+            'TCheckbutton',
+            background=BMW['surface'],
+            foreground=BMW['body'],
+        )
+        style.configure(
+            'Horizontal.TScale',
+            background=BMW['surface'],
+            troughcolor=BMW['surface_soft'],
+        )
+
+    def _build_header(self):
+        header = tk.Frame(self, bg=BMW['canvas'], padx=18, pady=12)
+        header.pack(fill='x')
+
+        title = tk.Frame(header, bg=BMW['canvas'])
+        title.pack(side='left')
+        tk.Label(
+            title,
+            text='M0609 OPERATOR HMI',
+            bg=BMW['canvas'],
+            fg=BMW['white'],
+            font=('DejaVu Sans', 20, 'bold'),
+        ).pack(anchor='w')
+        tk.Label(
+            title,
+            text='DOOSAN M0609 + RG2  |  TCP POSITION / CONTACT MONITOR',
+            bg=BMW['canvas'],
+            fg=BMW['muted'],
+            font=('DejaVu Sans', 9),
+        ).pack(anchor='w')
+
+        self.btn_estop = tk.Button(
+            header,
+            text='EMERGENCY\nSTOP',
+            command=self.node.cmd_estop,
+            bg=BMW['red'],
+            fg=BMW['white'],
+            activebackground='#a91d14',
+            activeforeground=BMW['white'],
+            relief='flat',
+            font=('DejaVu Sans', 12, 'bold'),
+            width=14,
+            height=2,
+        )
+        self.btn_estop.pack(side='right')
+
+        self.lbl_main_status = tk.Label(
+            header,
+            text='INITIALIZING',
+            bg=BMW['muted'],
+            fg=BMW['white'],
+            font=('DejaVu Sans', 12, 'bold'),
+            width=16,
+            height=2,
+        )
+        self.lbl_main_status.pack(side='right', padx=10)
+
+    def _panel(self, parent, title):
+        panel = ttk.LabelFrame(parent, text=title, padding=10)
+        panel.pack(fill='both', expand=True, pady=(0, 8))
+        return panel
+
+    def _build_body(self):
+        body = tk.Frame(self, bg=BMW['canvas'], padx=18)
+        body.pack(fill='both', expand=True)
+        for column in range(3):
+            body.grid_columnconfigure(column, weight=1, uniform='column')
+        body.grid_rowconfigure(0, weight=1)
+
+        left = tk.Frame(body, bg=BMW['canvas'])
+        middle = tk.Frame(body, bg=BMW['canvas'])
+        right = tk.Frame(body, bg=BMW['canvas'])
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 5))
+        middle.grid(row=0, column=1, sticky='nsew', padx=5)
+        right.grid(row=0, column=2, sticky='nsew', padx=(5, 0))
+
+        self._build_state_panel(left)
+        self._build_communication_panel(left)
+        self._build_control_panel(middle)
+        self._build_position_panel(right)
+        self._build_sensor_panel(right)
+
+    def _build_state_panel(self, parent):
+        panel = self._panel(parent, '1. ROBOT STATE')
+        self.lbl_mode = ttk.Label(panel, text='Mode: -')
+        self.lbl_mode.pack(anchor='w', pady=2)
+        self.lbl_robot_state = ttk.Label(panel, text='Robot state: -')
+        self.lbl_robot_state.pack(anchor='w', pady=2)
+        self.lbl_tcp_pose = ttk.Label(
+            panel,
+            text='TCP: -',
+            justify='left',
+            font=('DejaVu Sans Mono', 9),
+        )
+        self.lbl_tcp_pose.pack(anchor='w', pady=(8, 2))
+        self.lbl_joint_pose = ttk.Label(
+            panel,
+            text='Joint: -',
+            justify='left',
+            font=('DejaVu Sans Mono', 8),
+        )
+        self.lbl_joint_pose.pack(anchor='w', pady=2)
+        self.lbl_speed = ttk.Label(panel, text='Speed: -')
+        self.lbl_speed.pack(anchor='w', pady=(8, 2))
+
+    def _build_communication_panel(self, parent):
+        panel = self._panel(parent, '2. COMMUNICATION')
+        row = ttk.Frame(panel)
+        row.pack(fill='x')
+        ttk.Label(row, text='Namespace /').pack(side='left')
+        self.var_namespace = tk.StringVar(value=self.node.ns)
+        ttk.Entry(row, textvariable=self.var_namespace, width=10).pack(
+            side='left',
+            padx=4,
+        )
+        ttk.Button(
+            row,
+            text='Reconnect',
+            command=self._reconnect,
+        ).pack(side='left')
+
+        self.lbl_ros = ttk.Label(panel, text='ROS: -')
+        self.lbl_ros.pack(anchor='w', pady=(10, 2))
+        self.lbl_pose_age = ttk.Label(panel, text='Pose data age: -')
+        self.lbl_pose_age.pack(anchor='w', pady=2)
+
+    def _build_control_panel(self, parent):
+        panel = self._panel(parent, '3. ROBOT CONTROL')
+
+        command_row = tk.Frame(panel, bg=BMW['surface'])
+        command_row.pack(fill='x', pady=(0, 10))
+        tk.Button(
+            command_row,
+            text='START',
+            command=self.node.cmd_start_motion,
+            bg=BMW['success'],
+            fg=BMW['white'],
+            relief='flat',
+            font=('DejaVu Sans', 11, 'bold'),
+            width=9,
+        ).pack(side='left', padx=(0, 4), ipady=7)
+        tk.Button(
+            command_row,
+            text='STOP',
+            command=self.node.cmd_stop_motion,
+            bg=BMW['warning'],
+            fg=BMW['canvas'],
+            relief='flat',
+            font=('DejaVu Sans', 11, 'bold'),
+            width=9,
+        ).pack(side='left', padx=4, ipady=7)
+        ttk.Button(
+            command_row,
+            text='E-STOP 해제',
+            command=self.node.cmd_clear_estop,
+        ).pack(side='right')
+
+        self.lbl_control_mode = tk.Label(
+            panel,
+            text='RELATIVE moveL  |  DR_BASE  |  ACTIVE TCP',
+            bg=BMW['blue'],
+            fg=BMW['white'],
+            font=('DejaVu Sans', 9, 'bold'),
+            pady=5,
+        )
+        self.lbl_control_mode.pack(fill='x', pady=(0, 8))
+
+        ttk.Label(panel, text='XYZ 이동 간격 (mm)').pack(anchor='w')
+        self.var_step = tk.DoubleVar(value=1.0)
+        ttk.Scale(
+            panel,
+            from_=1.0,
+            to=20.0,
+            variable=self.var_step,
+            orient='horizontal',
+        ).pack(fill='x')
+        self.lbl_step = ttk.Label(panel, text='Step: 1.0 mm')
+        self.lbl_step.pack(anchor='e')
+
+        jog = tk.Frame(panel, bg=BMW['surface'])
+        jog.pack(pady=8)
+        buttons = (
+            ('X-', 0, 0, 0, -1),
+            ('X+', 0, 2, 0, 1),
+            ('Y+', 0, 1, 1, 1),
+            ('Y-', 2, 1, 1, -1),
+            ('Z+', 1, 0, 2, 1),
+            ('Z-', 1, 2, 2, -1),
+        )
+        for text, row, column, axis, direction in buttons:
+            ttk.Button(
+                jog,
+                text=text,
+                command=lambda a=axis, d=direction: self._jog(a, d),
+                width=6,
+            ).grid(row=row, column=column, padx=3, pady=3)
+        ttk.Label(
+            jog,
+            text='moveL',
+            anchor='center',
+            width=7,
+        ).grid(row=1, column=1, padx=3, pady=3)
+
+        # --- TCP 회전 (Rx/Ry/Rz 상대 moveL) ---
+        ttk.Label(panel, text='TCP 회전 간격 (deg)').pack(anchor='w', pady=(8, 0))
+        self.var_rot_step = tk.DoubleVar(value=5.0)
+        ttk.Scale(
+            panel,
+            from_=1.0,
+            to=45.0,
+            variable=self.var_rot_step,
+            orient='horizontal',
+        ).pack(fill='x')
+        self.lbl_rot_step = ttk.Label(panel, text='Rot: 5.0 deg')
+        self.lbl_rot_step.pack(anchor='e')
+
+        rot = tk.Frame(panel, bg=BMW['surface'])
+        rot.pack(pady=8)
+        rot_buttons = (
+            ('Rx-', 0, 0, 3, -1),
+            ('Rx+', 0, 2, 3, 1),
+            ('Ry+', 0, 1, 4, 1),
+            ('Ry-', 2, 1, 4, -1),
+            ('Rz+', 1, 0, 5, 1),
+            ('Rz-', 1, 2, 5, -1),
+        )
+        for text, row, column, axis, direction in rot_buttons:
+            ttk.Button(
+                rot,
+                text=text,
+                command=lambda a=axis, d=direction: self._jog_rot(a, d),
+                width=6,
+            ).grid(row=row, column=column, padx=3, pady=3)
+        ttk.Label(
+            rot,
+            text='회전',
+            anchor='center',
+            width=7,
+        ).grid(row=1, column=1, padx=3, pady=3)
+
+        # --- 그리퍼 회전 (J6 조인트 상대 jog) ---
+        ttk.Label(panel, text='그리퍼 회전 J6 간격 (deg)').pack(
+            anchor='w',
+            pady=(8, 0),
+        )
+        self.var_j6_step = tk.DoubleVar(value=10.0)
+        ttk.Scale(
+            panel,
+            from_=1.0,
+            to=90.0,
+            variable=self.var_j6_step,
+            orient='horizontal',
+        ).pack(fill='x')
+        self.lbl_j6_step = ttk.Label(panel, text='J6: 10.0 deg')
+        self.lbl_j6_step.pack(anchor='e')
+        j6row = tk.Frame(panel, bg=BMW['surface'])
+        j6row.pack(pady=6)
+        ttk.Button(
+            j6row,
+            text='J6 -',
+            command=lambda: self._jog_joint6(-1),
+            width=10,
+        ).pack(side='left', padx=4)
+        ttk.Button(
+            j6row,
+            text='J6 +',
+            command=lambda: self._jog_joint6(1),
+            width=10,
+        ).pack(side='left', padx=4)
+
+        # --- 그리퍼 열기 / 닫기 (OnRobot RG2) ---
+        grip = tk.Frame(panel, bg=BMW['surface'])
+        grip.pack(fill='x', pady=(8, 0))
+        ttk.Button(
+            grip,
+            text='그리퍼 열기',
+            command=lambda: self.node.cmd_gripper('o'),
+        ).pack(side='left', fill='x', expand=True, padx=(0, 2), ipady=4)
+        ttk.Button(
+            grip,
+            text='그리퍼 닫기',
+            command=lambda: self.node.cmd_gripper('c'),
+        ).pack(side='left', fill='x', expand=True, padx=(2, 0), ipady=4)
+
+        ttk.Label(panel, text='TCP 선속도 제한 (mm/s)').pack(
+            anchor='w',
+            pady=(8, 0),
+        )
+        self.var_linear_speed = tk.DoubleVar(
+            value=self.node.safety.max_lin_vel_mms
+        )
+        ttk.Scale(
+            panel,
+            from_=1.0,
+            to=300.0,
+            variable=self.var_linear_speed,
+            orient='horizontal',
+            command=self._set_linear_speed,
+        ).pack(fill='x')
+        self.lbl_manual_offset = ttk.Label(
+            panel,
+            text='버튼 1회 = 선택한 BASE축으로 상대 직선이동',
+        )
+        self.lbl_manual_offset.pack(anchor='w', pady=(8, 0))
+
+    def _build_position_panel(self, parent):
+        panel = self._panel(parent, '4. TCP PATH POINTS')
+        ttk.Label(
+            panel,
+            text='현재 활성 TCP의 DR_BASE 절대 자세를 순서대로 저장합니다.',
+            wraplength=310,
+        ).pack(anchor='w', pady=(0, 8))
+        ttk.Button(
+            panel,
+            text='현재 위치를 다음 경로점으로 추가',
+            command=self._capture_position,
+        ).pack(fill='x', pady=2)
+
+        list_frame = ttk.Frame(panel)
+        list_frame.pack(fill='both', expand=True, pady=6)
+        self.list_path_positions = tk.Listbox(
+            list_frame,
+            height=7,
+            bg=BMW['surface_soft'],
+            fg=BMW['body'],
+            selectbackground=BMW['blue'],
+            borderwidth=0,
+            font=('DejaVu Sans Mono', 8),
+        )
+        path_scroll = ttk.Scrollbar(
+            list_frame,
+            orient='vertical',
+            command=self.list_path_positions.yview,
+        )
+        self.list_path_positions.configure(yscrollcommand=path_scroll.set)
+        self.list_path_positions.pack(side='left', fill='both', expand=True)
+        path_scroll.pack(side='right', fill='y')
+
+        edit_row = ttk.Frame(panel)
+        edit_row.pack(fill='x', pady=2)
+        ttk.Button(
+            edit_row,
+            text='마지막 좌표 삭제',
+            command=self._remove_last_position,
+        ).pack(side='left', fill='x', expand=True, padx=(0, 2))
+        ttk.Button(
+            edit_row,
+            text='전체 삭제',
+            command=self._clear_positions,
+        ).pack(side='left', fill='x', expand=True, padx=(2, 0))
+        ttk.Button(
+            panel,
+            text='전체 경로 CSV 클립보드 복사',
+            command=self._copy_positions,
+        ).pack(fill='x', pady=2)
+
+    def _build_sensor_panel(self, parent):
+        panel = self._panel(parent, '5. SENSOR / SAFETY')
+        self.lbl_force = ttk.Label(
+            panel,
+            text='Force: -',
+            font=('DejaVu Sans Mono', 9),
+        )
+        self.lbl_force.pack(anchor='w', pady=2)
+        self.lbl_contact = tk.Label(
+            panel,
+            text='CONTACT: NORMAL',
+            bg=BMW['success'],
+            fg=BMW['white'],
+            font=('DejaVu Sans', 10, 'bold'),
+            pady=5,
+        )
+        self.lbl_contact.pack(fill='x', pady=6)
+        self.lbl_safety = ttk.Label(
+            panel,
+            text='Safety: -',
+            justify='left',
+        )
+        self.lbl_safety.pack(anchor='w', pady=2)
+
+    def _build_log(self):
+        frame = ttk.LabelFrame(self, text='6. EVENT LOG', padding=8)
+        frame.pack(fill='both', padx=18, pady=(0, 14))
+        tools = ttk.Frame(frame)
+        tools.pack(fill='x', pady=(0, 4))
+        ttk.Label(tools, text='Filter').pack(side='left')
+        self.var_log_filter = tk.StringVar(value='ALL')
+        ttk.Combobox(
+            tools,
+            textvariable=self.var_log_filter,
+            values=('ALL', 'INFO', 'WARN', 'ERROR'),
+            state='readonly',
+            width=8,
+        ).pack(side='left', padx=5)
+        self.list_log = tk.Listbox(
+            frame,
+            height=7,
+            bg=BMW['surface_soft'],
+            fg=BMW['body'],
+            selectbackground=BMW['blue'],
+            borderwidth=0,
+            font=('DejaVu Sans Mono', 9),
+        )
+        self.list_log.pack(fill='both', expand=True)
+
+    def _reconnect(self):
+        self.node.request_namespace_change(
+            self.var_namespace.get().strip()
+        )
+
+    def _set_linear_speed(self, value):
+        speed = float(value)
+        self.node.safety.max_lin_vel_mms = speed
+        self.node.safety.max_lin_acc_mms2 = min(
+            400.0,
+            max(100.0, speed * 2.0),
+        )
+
+    def _jog(self, axis, direction):
+        step = float(self.var_step.get()) * direction
+        self.node.cmd_jog_task(axis, step)
+
+    def _jog_rot(self, axis, direction):
+        step = float(self.var_rot_step.get()) * direction
+        self.node.cmd_jog_task(axis, step)
+
+    def _jog_joint6(self, direction):
+        step = float(self.var_j6_step.get()) * direction
+        self.node.cmd_jog_joint6(step)
+
+    @staticmethod
+    def _pose_text(pose):
+        return '[' + ', '.join(f'{float(value):.4f}' for value in pose) + ']'
+
+    def _capture_position(self):
+        snap = self.node.shared.snapshot()
+        if snap['dry_run']:
+            self.node.shared.add_alert(
+                'warn',
+                '경로점 기록 실패: DRY-RUN 모드입니다',
+            )
+            return
+        if not snap['connected'] or snap['comm_error']:
+            self.node.shared.add_alert(
+                'error',
+                '경로점 기록 실패: 로봇 통신을 확인하세요',
+            )
+            return
+        pose = [float(value) for value in snap['task_pose']]
+        if not all(math.isfinite(value) for value in pose):
+            self.node.shared.add_alert(
+                'error',
+                '경로점 기록 실패: 좌표가 유효하지 않습니다',
+            )
+            return
+        self.path_positions.append(pose)
+        index = len(self.path_positions)
+        self.list_path_positions.insert(
+            tk.END,
+            f'P{index:02d}  ' + ', '.join(f'{value:.4f}' for value in pose),
+        )
+        self.list_path_positions.yview_moveto(1.0)
+        self.node.shared.add_alert(
+            'info',
+            f'Path point P{index:02d} captured (TCP / DR_BASE): '
+            f'{self._pose_text(pose)}',
+        )
+
+    def _remove_last_position(self):
+        if not self.path_positions:
+            self.node.shared.add_alert('warn', '삭제할 경로점이 없습니다')
+            return
+        removed_index = len(self.path_positions)
+        self.path_positions.pop()
+        self.list_path_positions.delete(tk.END)
+        self.node.shared.add_alert(
+            'info',
+            f'Path point P{removed_index:02d} removed',
+        )
+
+    def _clear_positions(self):
+        count = len(self.path_positions)
+        self.path_positions.clear()
+        self.list_path_positions.delete(0, tk.END)
+        self.node.shared.add_alert(
+            'info',
+            f'Cleared {count} saved path point(s)',
+        )
+
+    def _copy_positions(self):
+        if not self.path_positions:
+            self.node.shared.add_alert('warn', '복사할 경로점이 없습니다')
+            return
+        lines = [
+            '기준 좌표계 = DR_BASE',
+            'TCP = 현재 활성 TCP',
+            'X,Y,Z,A,B,C',
+        ]
+        lines.extend(
+            ','.join(f'{value:.4f}' for value in pose)
+            for pose in self.path_positions
+        )
+        self.clipboard_clear()
+        self.clipboard_append('\n'.join(lines))
+        self.node.shared.add_alert(
+            'info',
+            f'{len(self.path_positions)}개 경로점을 CSV로 복사했습니다',
+        )
+
+    def _refresh(self):
+        snap = self.node.shared.snapshot()
+        now = time.time()
+
+        if snap['estop_active']:
+            status, color = 'E-STOP', BMW['red']
+        elif snap['comm_error']:
+            status, color = 'COMM ERROR', BMW['red']
+        elif snap['dry_run']:
+            status, color = 'DRY-RUN', BMW['blue']
+        elif self.node.motion_enabled:
+            status, color = 'RUNNING', BMW['success']
+        elif snap['connected']:
+            status, color = 'IDLE', BMW['muted']
+        else:
+            status, color = 'DISCONNECTED', BMW['red']
+        self.lbl_main_status.configure(text=status, bg=color)
+
+        mode = 'SIMULATION' if snap['dry_run'] else (
+            'MANUAL JOG' if self.node.motion_enabled else 'IDLE'
+        )
+        self.lbl_mode.configure(text=f'Mode: {mode}')
+        self.lbl_robot_state.configure(
+            text=f"Robot state code: {snap['robot_state_code']}"
+        )
+
+        pose = snap['task_pose']
+        self.lbl_tcp_pose.configure(
+            text=(
+                f'X {pose[0]:9.3f}  Y {pose[1]:9.3f}\n'
+                f'Z {pose[2]:9.3f} mm\n'
+                f'A {pose[3]:9.3f}  B {pose[4]:9.3f}  '
+                f'C {pose[5]:9.3f} deg'
+            )
+        )
+        joints = snap['joint_pose']
+        self.lbl_joint_pose.configure(
+            text='Joint: ' + ' '.join(f'{value:6.1f}' for value in joints)
+        )
+        self.lbl_speed.configure(
+            text=(
+                f'Speed limit: linear '
+                f'{self.node.safety.max_lin_vel_mms:.1f} mm/s, '
+                f'angular {self.node.safety.max_tilt_vel_dps:.2f} deg/s'
+            )
+        )
+
+        ros_text = 'CONNECTED' if snap['connected'] else 'DISCONNECTED'
+        self.lbl_ros.configure(text=f'ROS: {ros_text}')
+        pose_age_ms = max(0.0, now - self.node._last_posx_ok_t) * 1000.0
+        self.lbl_pose_age.configure(
+            text=f'Pose data age: {pose_age_ms:.0f} ms'
+        )
+
+        self.lbl_step.configure(
+            text=f'Step: {float(self.var_step.get()):.1f} mm'
+        )
+        self.lbl_rot_step.configure(
+            text=f'Rot: {float(self.var_rot_step.get()):.1f} deg'
+        )
+        self.lbl_j6_step.configure(
+            text=f'J6: {float(self.var_j6_step.get()):.1f} deg'
+        )
+        self.lbl_manual_offset.configure(
+            text=(
+                '버튼 1회 = 선택한 BASE축으로 '
+                f'{float(self.var_step.get()):.1f} mm 상대 moveL'
+            )
+        )
+
+        wrench = snap['wrench_plate']
+        self.lbl_force.configure(
+            text=(
+                f'F = [{wrench[0]:+.2f}, {wrench[1]:+.2f}, '
+                f'{wrench[2]:+.2f}] N\n'
+                f'M = [{wrench[3]:+.3f}, {wrench[4]:+.3f}, '
+                f'{wrench[5]:+.3f}] Nm'
+            )
+        )
+        contact = max(abs(float(value)) for value in wrench[:3]) >= 10.0
+        self.lbl_contact.configure(
+            text='CONTACT: DETECTED' if contact else 'CONTACT: NORMAL',
+            bg=BMW['red'] if contact else BMW['success'],
+        )
+        self.lbl_safety.configure(
+            text=(
+                f"E-STOP: {'ACTIVE' if snap['estop_active'] else 'CLEAR'}\n"
+                f"Communication: {'FAULT' if snap['comm_error'] else 'OK'}\n"
+                f"Workspace limit: {'HIT' if snap['limit_hit'] else 'OK'}"
+            )
+        )
+
+        alerts = snap['alerts']
+        selected_filter = self.var_log_filter.get().lower()
+        if (
+            len(alerts) != self._last_alert_count
+            or getattr(self, '_last_filter', None) != selected_filter
+        ):
+            self.list_log.delete(0, tk.END)
+            for timestamp, level, message in list(alerts)[-100:]:
+                if selected_filter != 'all' and level != selected_filter:
+                    continue
+                stamp = datetime.fromtimestamp(timestamp).strftime('%H:%M:%S')
+                self.list_log.insert(
+                    tk.END,
+                    f'[{stamp}] {level.upper():5s}  {message}',
+                )
+            self.list_log.yview_moveto(1.0)
+            self._last_alert_count = len(alerts)
+            self._last_filter = selected_filter
+
+        self.after(100, self._refresh)
+
+    def _on_close(self):
+        self.node.cmd_stop_motion()
         self.destroy()
 
 
@@ -2160,14 +3038,20 @@ def main(args=None):
     # what lets the control loop read SharedState/config fields without a lock
     # (see SharedState's docstring-comment) and keeps a slow discrete-move response
     # from racing the fast control tick. The Tkinter mainloop() owns the main thread.
-    spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+    def _spin_node():
+        try:
+            rclpy.spin(node)
+        except ExternalShutdownException:
+            pass
+
+    spin_thread = threading.Thread(target=_spin_node, daemon=True)
     spin_thread.start()
 
-    app = App(node)
+    app = SimpleHMI(node)
     try:
         app.mainloop()
     finally:
-        node.cmd_estop()
+        node.cmd_stop_motion()
         node.destroy_node()
         rclpy.shutdown()
         spin_thread.join(timeout=2.0)
