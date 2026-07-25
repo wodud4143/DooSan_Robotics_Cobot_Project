@@ -41,7 +41,7 @@ import json
 import math
 import sys
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -98,6 +98,12 @@ GRIND_BY_BUTTON = {
 }
 DEGREES_PER_GRINDER_TURN = 360.0
 
+# 그라인더 실제 회전 진행률 측정 설정
+GRINDER_USER_COORD = 101
+GRINDER_PROGRESS_UPDATE_SEC = 0.10
+GRINDER_MOTION_START_TIMEOUT_SEC = 2.0
+MOTION_IDLE = 0
+
 # move_periodic 종료 후 사람이 병을 가볍게 쳤는지 확인하는 외력 조건입니다.
 # 대기 시작 시 측정한 기준 힘에서 10 N 이상 변화하면 완료로 판정합니다.
 EXTERNAL_FORCE_TRIGGER_N = 4.0
@@ -121,6 +127,48 @@ ROBOT_STATE_TOPIC_CANDIDATES = (
 )
 
 
+def _pose6_from_dsr(value: Any) -> tuple[float, float, float, float, float, float]:
+    """get_current_posx() 반환값에서 6축 pose를 추출한다.
+
+    DSR_ROBOT2 버전에 따라 posx 자체 또는 (posx, solution_space) 형태로
+    반환될 수 있어 두 형식을 모두 처리한다.
+    """
+    candidate = value
+
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        first = value[0]
+        if hasattr(first, "__iter__") and not isinstance(first, (str, bytes)):
+            first_values = list(first)
+            if len(first_values) >= 6:
+                candidate = first_values
+
+    if hasattr(candidate, "__iter__") and not isinstance(
+        candidate, (str, bytes)
+    ):
+        values = [float(item) for item in list(candidate)]
+    else:
+        raise RuntimeError(f"현재 TCP pose 형식이 올바르지 않습니다: {value!r}")
+
+    if len(values) < 6 or not all(math.isfinite(item) for item in values[:6]):
+        raise RuntimeError(f"현재 TCP pose 값이 올바르지 않습니다: {value!r}")
+
+    return tuple(values[:6])
+
+
+def _wrap_radians(angle: float) -> float:
+    """각도를 [-pi, pi) 범위로 정규화한다."""
+    return (float(angle) + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _json_turn_value(value: float) -> int | float:
+    """정수 회전은 JSON 정수로, 부분 회전은 소수로 반환한다."""
+    rounded = round(float(value), 3)
+    nearest = round(rounded)
+    if abs(rounded - nearest) < 1.0e-6:
+        return int(nearest)
+    return rounded
+
+
 class StatusReporter:
     """FastAPI Web UI가 구독할 JSON 상태를 발행한다."""
 
@@ -134,6 +182,7 @@ class StatusReporter:
         self._selected_grind = ""
         self._selected_grind_button: Optional[int] = None
         self._grind_turns = 0
+        self._grind_current_turns = 0.0
         self._force_delta_n = 0.0
         self._force_peak_n = 0.0
         self._cycle_id = 1
@@ -151,6 +200,7 @@ class StatusReporter:
         self._selected_grind_button = button
         self._selected_grind = grind_name
         self._grind_turns = turns
+        self._grind_current_turns = 0.0
 
     def publish(
         self,
@@ -165,6 +215,7 @@ class StatusReporter:
         waiting_external_force: bool = False,
         force_delta_n: Optional[float] = None,
         force_peak_n: Optional[float] = None,
+        grind_current_turns: Optional[float] = None,
         button: Optional[int] = None,
         error: str = "",
     ) -> None:
@@ -172,6 +223,17 @@ class StatusReporter:
             self._force_delta_n = float(force_delta_n)
         if force_peak_n is not None:
             self._force_peak_n = float(force_peak_n)
+        if grind_current_turns is not None:
+            current = max(0.0, float(grind_current_turns))
+            if self._grind_turns > 0:
+                current = min(current, float(self._grind_turns))
+            self._grind_current_turns = current
+
+        grind_progress = 0.0
+        if self._grind_turns > 0:
+            grind_progress = (
+                self._grind_current_turns / float(self._grind_turns) * 100.0
+            )
 
         payload = {
             "phase": phase,
@@ -190,6 +252,10 @@ class StatusReporter:
             "selected_grind": self._selected_grind,
             "selected_grind_button": self._selected_grind_button,
             "grind_turns": self._grind_turns,
+            "grind_current_turns": _json_turn_value(
+                self._grind_current_turns
+            ),
+            "grind_progress": round(grind_progress, 1),
             "button": button,
             "cycle_id": self._cycle_id,
             "error": error,
@@ -426,6 +492,7 @@ def main(args=None) -> None:
     movej = dsr2.movej
     movel = dsr2.movel
     movec = dsr2.movec
+    amovec = getattr(dsr2, "amovec", None)
     amovel = dsr2.amovel
     move_periodic = dsr2.move_periodic
     task_compliance_ctrl = dsr2.task_compliance_ctrl
@@ -434,6 +501,9 @@ def main(args=None) -> None:
     set_digital_output = dsr2.set_digital_output
     get_digital_input = dsr2.get_digital_input
     get_tool_force = dsr2.get_tool_force
+    get_current_posx = dsr2.get_current_posx
+    check_motion = getattr(dsr2, "check_motion", None)
+    mwait = getattr(dsr2, "mwait", None)
     set_tool = dsr2.set_tool
     set_tcp = dsr2.set_tcp
     get_tool = dsr2.get_tool
@@ -702,9 +772,155 @@ def main(args=None) -> None:
         # status.step("bean_drop", 7)  # UI 상태 발행용 — 비활성화
         movej(System_home, radius=0.0, ra=DR_MV_RA_DUPLICATE)
 
+    def publish_grinding_progress(
+        current_turns: float,
+        total_turns: int,
+    ) -> None:
+        """웹 UI에 실제 그라인더 회전량과 전체 회전량을 발행한다."""
+        total = max(1, int(total_turns))
+        current = max(0.0, min(float(current_turns), float(total)))
+        ratio = current / float(total)
+        percent = ratio * 100.0
+        overall_progress = int(round(42.0 + 25.0 * ratio))
+
+        status.publish(
+            phase="GRINDING",
+            screen=4,
+            progress=overall_progress,
+            title="원두를 갈고 있습니다",
+            message=(
+                f"현재 {current:.2f} / {total}회전 "
+                f"({percent:.0f}%) 진행했습니다."
+            ),
+            busy=True,
+            grind_current_turns=current,
+        )
+
+    def grind_with_continuous_progress(
+        grind_via,
+        grind_end,
+        grind_turns: int,
+    ) -> None:
+        """단일 amovec를 유지하며 현재 TCP 각도로 실제 회전량을 계산한다."""
+        total_angle = DEGREES_PER_GRINDER_TURN * float(grind_turns)
+        start_pose = _pose6_from_dsr(
+            get_current_posx(ref=GRINDER_USER_COORD)
+        )
+        start_angle = math.atan2(start_pose[1], start_pose[0])
+
+        # 현재점 -> 경유점 방향으로 원호 진행 방향을 결정한다.
+        via_angle = math.atan2(-124.5, 0.0)
+        direction_delta = _wrap_radians(via_angle - start_angle)
+        direction = -1.0 if direction_delta < 0.0 else 1.0
+
+        publish_grinding_progress(0.0, grind_turns)
+        amovec(
+            grind_via,
+            grind_end,
+            ref=GRINDER_USER_COORD,
+            angle=[total_angle, 0.0],
+            ra=DR_MV_RA_OVERRIDE,
+        )
+
+        last_angle = start_angle
+        accumulated_angle = 0.0
+        motion_seen = False
+        motion_start_deadline = (
+            time.monotonic() + GRINDER_MOTION_START_TIMEOUT_SEC
+        )
+        next_update = 0.0
+        monitor_warning_logged = False
+
+        while rclpy.ok():
+            now = time.monotonic()
+
+            try:
+                motion_state = int(check_motion())
+            except Exception as error:
+                if not monitor_warning_logged:
+                    node.get_logger().warning(
+                        "check_motion() 실패로 회전 중 실시간 측정을 중단하고 "
+                        f"모션 종료만 기다립니다: {error}"
+                    )
+                    monitor_warning_logged = True
+                if callable(mwait):
+                    mwait(0)
+                break
+
+            if motion_state != MOTION_IDLE:
+                motion_seen = True
+
+            try:
+                pose = _pose6_from_dsr(
+                    get_current_posx(ref=GRINDER_USER_COORD)
+                )
+                current_angle = math.atan2(pose[1], pose[0])
+                angular_step = _wrap_radians(current_angle - last_angle)
+                directed_step = direction * angular_step
+
+                # 반대 방향의 미세 진동은 진행량에서 제외한다.
+                if directed_step > 0.0:
+                    accumulated_angle += directed_step
+
+                last_angle = current_angle
+                current_turns = min(
+                    accumulated_angle / (2.0 * math.pi),
+                    float(grind_turns),
+                )
+
+                if now >= next_update:
+                    publish_grinding_progress(current_turns, grind_turns)
+                    next_update = now + GRINDER_PROGRESS_UPDATE_SEC
+            except Exception as error:
+                if not monitor_warning_logged:
+                    node.get_logger().warning(
+                        "그라인더 현재 pose를 읽지 못해 마지막 진행률을 유지합니다: "
+                        f"{error}"
+                    )
+                    monitor_warning_logged = True
+
+            if motion_seen and motion_state == MOTION_IDLE:
+                break
+
+            if not motion_seen and now >= motion_start_deadline:
+                node.get_logger().warning(
+                    "amovec 시작 상태를 확인하지 못했습니다. 모션 종료를 기다립니다."
+                )
+                if callable(mwait):
+                    mwait(0)
+                break
+
+            time.sleep(0.03)
+
+        if callable(mwait):
+            mwait(0)
+
+        publish_grinding_progress(float(grind_turns), grind_turns)
+
+    def grind_with_turn_steps(
+        grind_via,
+        grind_end,
+        grind_turns: int,
+    ) -> None:
+        """비동기 API 미지원 시 1회전 movec 단위로 진행률을 발행한다."""
+        publish_grinding_progress(0.0, grind_turns)
+
+        for completed_turns in range(1, grind_turns + 1):
+            movec(
+                grind_via,
+                grind_end,
+                radius=0.0,
+                ref=GRINDER_USER_COORD,
+                angle=[DEGREES_PER_GRINDER_TURN, 0.0],
+                ra=DR_MV_RA_OVERRIDE,
+            )
+            publish_grinding_progress(float(completed_turns), grind_turns)
+
     def grinder(grind_turns: int) -> None:
         """선택된 회전 수만큼 그라인더 손잡이를 돌려 원두를 분쇄."""
-        grind_angle = DEGREES_PER_GRINDER_TURN * grind_turns
+        if grind_turns <= 0:
+            raise ValueError(f"그라인더 회전 수는 1 이상이어야 합니다: {grind_turns}")
+
         # status.step("grinder", 0)  # UI 상태 발행용 — 비활성화
         movej(System_handle_j, radius=0.0, ra=DR_MV_RA_DUPLICATE)
         jar_grip_open()
@@ -720,26 +936,36 @@ def main(args=None) -> None:
             radius=0.0, ra=DR_MV_RA_DUPLICATE,
         )
 
-        # status.step("grinder", 2)  # UI 상태 발행용 — 비활성화
-        task_compliance_ctrl()
-        set_stiffnessx([1500.0, 1500.0, 2500.0, 150.0, 150.0, 200.0], time=0.5)
-
-        # status.step("grinder", 3)  # UI 상태 발행용 — 비활성화
-        movec(
-            posx(0.0, -124.5, -5.0, 90.0, -179.99, 88.27),
-            posx(-124.5, 0.0, -5.0, 90.0, -179.99, 88.27),
-            radius=0.0,
-            ref=101,  # teach pendant에 등록된 사용자 좌표계 101
-            angle=[grind_angle, 0.0],
-            ra=DR_MV_RA_OVERRIDE,
-            # 원본에는 ori=DR_MV_ORI_FIXED, app_type=DR_MV_APP_NONE 도 있었으나
-            # 실제 movec() 시그니처에 없는 키워드라 TypeError 나서 제거함 (DRL 원본의
-            # app/ori 개념이 Python API 변환 과정에서 잘못 옮겨진 것으로 보임)
+        grind_via = posx(
+            0.0, -124.5, -5.0, 90.0, -179.99, 88.27
+        )
+        grind_end = posx(
+            -124.5, 0.0, -5.0, 90.0, -179.99, 88.27
         )
 
-        # status.step("grinder", 4)  # UI 상태 발행용 — 비활성화
-        release_compliance_ctrl()
-        jar_grip_open()
+        # status.step("grinder", 2)  # UI 상태 발행용 — 비활성화
+        task_compliance_ctrl()
+        set_stiffnessx(
+            [1500.0, 1500.0, 2500.0, 150.0, 150.0, 200.0],
+            time=0.5,
+        )
+
+        try:
+            # amovec + check_motion이 있으면 기존처럼 한 번의 연속 원호 모션을
+            # 유지하면서 좌표계 101의 현재 X/Y 각도로 실제 회전량을 측정한다.
+            if callable(amovec) and callable(check_motion):
+                grind_with_continuous_progress(
+                    grind_via, grind_end, grind_turns
+                )
+            else:
+                node.get_logger().warning(
+                    "amovec/check_motion 미지원: 1회전 movec 단위 진행률로 대체합니다."
+                )
+                grind_with_turn_steps(grind_via, grind_end, grind_turns)
+        finally:
+            # status.step("grinder", 4)  # UI 상태 발행용 — 비활성화
+            release_compliance_ctrl()
+            jar_grip_open()
 
     def dripper_in() -> None:
         """드립 병을 잡고 주기 운동으로 커피를 추출."""
@@ -947,6 +1173,7 @@ def main(args=None) -> None:
                 f"그라인더 회전 수는 {grind_turns}회입니다."
             ),
             busy=True,
+            grind_current_turns=0.0,
         )
         grinder(grind_turns)
         # status.stage_done("grinder")  # UI 상태 발행용 — 비활성화
