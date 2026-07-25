@@ -8,11 +8,13 @@ M0609 + OnRobot RG2 협동로봇 자동 커피 추출 시스템
 원본 Task Writer(DRL) 프로그램(m0609_coffe_system.drl, System.drvar)을
 ROS2 단일 파일 노드로 변환한 것입니다.
 
-동작 순서 (bean_drop -> grinder -> dripper_in, 1회 실행)
-==========================================================
-1. bean_drop   : 스푼을 잡고 원두를 퍼서 그라인더 호퍼에 투입
-2. grinder     : 그라인더 손잡이를 잡고 컴플라이언스 제어로 원호를 그리며 분쇄
-3. dripper_in  : 드립 병을 잡고 주기 운동(move_periodic)으로 커피를 추출
+동작 순서 (원두 선택 -> bean_drop -> 분쇄 굵기 선택 -> grinder -> dripper_in)
+============================================================================
+1. 원두 선택   : DI 13~16 물리 버튼으로 원두 종류 선택
+2. bean_drop   : 스푼을 잡고 원두를 퍼서 그라인더 호퍼에 투입
+3. 분쇄 선택   : DI 13~16 물리 버튼으로 3/5/7/10회전 선택
+4. grinder     : 선택된 회전 수만큼 원호 모션으로 분쇄
+5. dripper_in  : 병을 잡고 move_periodic 후 10 N 외력 감지 대기
 
 실행
 ====
@@ -36,6 +38,7 @@ ROS2 단일 파일 노드로 변환한 것입니다.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from typing import Callable, Optional
@@ -86,6 +89,24 @@ BEAN_BY_BUTTON = {
     16: {"id": "guatemala", "name": "과테말라 안티구아"},
 }
 
+# 분쇄 굵기 선택: 1회전은 movec angle 기준 360도입니다.
+GRIND_BY_BUTTON = {
+    13: {"id": "coarse", "name": "굵게 분쇄", "turns": 3},
+    14: {"id": "medium_coarse", "name": "중간 굵게 분쇄", "turns": 5},
+    15: {"id": "medium_fine", "name": "중간 곱게 분쇄", "turns": 7},
+    16: {"id": "fine", "name": "곱게 분쇄", "turns": 10},
+}
+DEGREES_PER_GRINDER_TURN = 360.0
+
+# move_periodic 종료 후 사람이 병을 가볍게 쳤는지 확인하는 외력 조건입니다.
+# 대기 시작 시 측정한 기준 힘에서 10 N 이상 변화하면 완료로 판정합니다.
+EXTERNAL_FORCE_TRIGGER_N = 4.0
+EXTERNAL_FORCE_SETTLE_SEC = 0.60
+EXTERNAL_FORCE_BASELINE_SAMPLES = 20
+EXTERNAL_FORCE_SAMPLE_SEC = 0.02
+EXTERNAL_FORCE_CONFIRM_SAMPLES = 2
+EXTERNAL_FORCE_UI_UPDATE_SEC = 0.20
+
 BUTTON_POLL_SEC = 0.03
 BUTTON_DEBOUNCE_SEC = 0.05
 BUTTON_BASELINE_STABLE_SEC = 0.20
@@ -110,11 +131,26 @@ class StatusReporter:
         self._publisher = node.create_publisher(String, STATUS_TOPIC, qos)
         self._selected_bean = ""
         self._selected_button: Optional[int] = None
+        self._selected_grind = ""
+        self._selected_grind_button: Optional[int] = None
+        self._grind_turns = 0
+        self._force_delta_n = 0.0
+        self._force_peak_n = 0.0
         self._cycle_id = 1
 
     def set_selection(self, button: int, bean_name: str) -> None:
         self._selected_button = button
         self._selected_bean = bean_name
+
+    def set_grind_selection(
+        self,
+        button: int,
+        grind_name: str,
+        turns: int,
+    ) -> None:
+        self._selected_grind_button = button
+        self._selected_grind = grind_name
+        self._grind_turns = turns
 
     def publish(
         self,
@@ -126,9 +162,17 @@ class StatusReporter:
         message: str,
         busy: bool,
         waiting_physical_button: bool = False,
+        waiting_external_force: bool = False,
+        force_delta_n: Optional[float] = None,
+        force_peak_n: Optional[float] = None,
         button: Optional[int] = None,
         error: str = "",
     ) -> None:
+        if force_delta_n is not None:
+            self._force_delta_n = float(force_delta_n)
+        if force_peak_n is not None:
+            self._force_peak_n = float(force_peak_n)
+
         payload = {
             "phase": phase,
             "screen": screen,
@@ -137,8 +181,15 @@ class StatusReporter:
             "message": message,
             "busy": busy,
             "waiting_physical_button": waiting_physical_button,
+            "waiting_external_force": waiting_external_force,
+            "force_threshold_n": EXTERNAL_FORCE_TRIGGER_N,
+            "force_delta_n": round(self._force_delta_n, 3),
+            "force_peak_n": round(self._force_peak_n, 3),
             "selected_bean": self._selected_bean,
             "selected_button": self._selected_button,
+            "selected_grind": self._selected_grind,
+            "selected_grind_button": self._selected_grind_button,
+            "grind_turns": self._grind_turns,
             "button": button,
             "cycle_id": self._cycle_id,
             "error": error,
@@ -470,6 +521,7 @@ def main(args=None) -> None:
     set_stiffnessx = dsr2.set_stiffnessx
     set_digital_output = dsr2.set_digital_output
     get_digital_input = dsr2.get_digital_input
+    get_tool_force = dsr2.get_tool_force
     set_tool = dsr2.set_tool
     set_tcp = dsr2.set_tcp
     get_tool = dsr2.get_tool
@@ -574,6 +626,101 @@ def main(args=None) -> None:
             return False
         return True
 
+    def read_external_force_xyz() -> tuple[float, float, float]:
+        """현재 TCP 외력의 병진 성분 Fx, Fy, Fz를 Tool 좌표계로 읽는다."""
+        value = get_tool_force(DR_TOOL)
+
+        if not isinstance(value, (list, tuple)) or len(value) < 3:
+            raise RuntimeError(
+                f"get_tool_force() 반환값이 올바르지 않습니다: {value!r}"
+            )
+
+        force_xyz = tuple(float(value[index]) for index in range(3))
+        if not all(math.isfinite(component) for component in force_xyz):
+            raise RuntimeError(
+                f"get_tool_force()에 유효하지 않은 값이 포함되어 있습니다: "
+                f"{force_xyz!r}"
+            )
+
+        return force_xyz
+
+    def wait_for_external_force(
+        threshold_n: float = EXTERNAL_FORCE_TRIGGER_N,
+    ) -> float:
+        """기준 힘 대비 외력 변화량이 threshold_n 이상일 때까지 기다린다.
+
+        move_periodic 직후의 잔류 진동과 정적 하중을 오인하지 않도록 잠시 안정화한
+        뒤 기준 힘을 평균 측정한다. 이후 3축 병진 힘 변화량의 벡터 크기가 연속
+        EXTERNAL_FORCE_CONFIRM_SAMPLES회 임계값 이상이면 병을 친 것으로 판정한다.
+        """
+        node.get_logger().info(
+            f"외력 감지 준비: {EXTERNAL_FORCE_SETTLE_SEC:.2f}초 안정화"
+        )
+        time.sleep(EXTERNAL_FORCE_SETTLE_SEC)
+
+        baseline_samples: list[tuple[float, float, float]] = []
+        for _ in range(EXTERNAL_FORCE_BASELINE_SAMPLES):
+            baseline_samples.append(read_external_force_xyz())
+            time.sleep(EXTERNAL_FORCE_SAMPLE_SEC)
+
+        baseline = tuple(
+            sum(sample[axis] for sample in baseline_samples)
+            / len(baseline_samples)
+            for axis in range(3)
+        )
+
+        node.get_logger().info(
+            "외력 기준값 설정 완료: "
+            f"Fx={baseline[0]:.3f}, Fy={baseline[1]:.3f}, "
+            f"Fz={baseline[2]:.3f} N, threshold={threshold_n:.1f} N"
+        )
+
+        consecutive = 0
+        peak_force = 0.0
+        next_ui_update = 0.0
+
+        while rclpy.ok():
+            current = read_external_force_xyz()
+            delta = tuple(
+                current[axis] - baseline[axis]
+                for axis in range(3)
+            )
+            delta_norm = math.sqrt(sum(component * component for component in delta))
+            peak_force = max(peak_force, delta_norm)
+
+            now = time.monotonic()
+            if now >= next_ui_update:
+                status.publish(
+                    phase="WAIT_EXTERNAL_FORCE",
+                    screen=5,
+                    progress=86,
+                    title="병 바닥을 가볍게 쳐주세요",
+                    message=(
+                        f"현재 외력 변화량은 {delta_norm:.1f} N입니다. "
+                        f"{threshold_n:.1f} N 이상 감지되면 자동으로 다음 단계로 진행합니다."
+                    ),
+                    busy=True,
+                    waiting_external_force=True,
+                    force_delta_n=delta_norm,
+                    force_peak_n=peak_force,
+                )
+                next_ui_update = now + EXTERNAL_FORCE_UI_UPDATE_SEC
+
+            if delta_norm >= threshold_n:
+                consecutive += 1
+                if consecutive >= EXTERNAL_FORCE_CONFIRM_SAMPLES:
+                    node.get_logger().info(
+                        f"외력 감지 완료: {delta_norm:.3f} N "
+                        f"(peak={peak_force:.3f} N)"
+                    )
+                    return delta_norm
+            else:
+                consecutive = 0
+
+            time.sleep(EXTERNAL_FORCE_SAMPLE_SEC)
+
+        raise KeyboardInterrupt
+
     # status = StatusReporter(node)  # UI 상태 발행용 — 비활성화
 
     # 아래 movel()/amovel() 호출들: 원본에는 전부 app_type=DR_MV_APP_NONE 키워드가
@@ -643,8 +790,9 @@ def main(args=None) -> None:
         # status.step("bean_drop", 7)  # UI 상태 발행용 — 비활성화
         movej(System_home, radius=0.0, ra=DR_MV_RA_DUPLICATE)
 
-    def grinder() -> None:
-        """그라인더 손잡이를 잡고 컴플라이언스 제어로 원호를 그리며 분쇄."""
+    def grinder(grind_turns: int) -> None:
+        """선택된 회전 수만큼 그라인더 손잡이를 돌려 원두를 분쇄."""
+        grind_angle = DEGREES_PER_GRINDER_TURN * grind_turns
         # status.step("grinder", 0)  # UI 상태 발행용 — 비활성화
         movej(System_handle_j, radius=0.0, ra=DR_MV_RA_DUPLICATE)
         jar_grip_open()
@@ -670,7 +818,7 @@ def main(args=None) -> None:
             posx(-124.5, 0.0, -5.0, 90.0, -179.99, 88.27),
             radius=0.0,
             ref=101,  # teach pendant에 등록된 사용자 좌표계 101
-            angle=[360.0, 0.0],
+            angle=[grind_angle, 0.0],
             ra=DR_MV_RA_OVERRIDE,
             # 원본에는 ori=DR_MV_ORI_FIXED, app_type=DR_MV_APP_NONE 도 있었으나
             # 실제 movec() 시그니처에 없는 키워드라 TypeError 나서 제거함 (DRL 원본의
@@ -721,29 +869,32 @@ def main(args=None) -> None:
         )
 
         status.publish(
-            phase="WAIT_USER_TAP",
-            screen=4,
+            phase="WAIT_EXTERNAL_FORCE",
+            screen=5,
             progress=86,
-            title="병에 남은 가루를 확인해 주세요",
+            title="병 바닥을 가볍게 쳐주세요",
             message=(
-                "병에 가루가 남아있으면 병 바닥을 살짝 쳐주세요. "
-                "확인이 끝나면 물리 버튼 13~16 중 아무 버튼이나 눌러주세요."
+                f"기준 힘 대비 {EXTERNAL_FORCE_TRIGGER_N:.1f} N 이상의 외력이 "
+                "감지되면 커피가 털린 것으로 확인하고 자동으로 다음 단계로 진행합니다."
             ),
             busy=True,
-            waiting_physical_button=True,
+            waiting_external_force=True,
+            force_delta_n=0.0,
+            force_peak_n=0.0,
         )
-        pressed_button = buttons.wait_for_button()
+        detected_force_n = wait_for_external_force(EXTERNAL_FORCE_TRIGGER_N)
         status.publish(
             phase="FILTER_FINISHING",
-            screen=4,
+            screen=5,
             progress=92,
             title="커피 필터 투입을 마무리하는 중",
             message=(
-                f"물리 버튼 {pressed_button} 입력을 확인했습니다. "
+                f"{detected_force_n:.1f} N의 외력을 감지했습니다. "
                 "병을 제자리로 옮깁니다."
             ),
             busy=True,
-            button=pressed_button,
+            force_delta_n=detected_force_n,
+            force_peak_n=detected_force_n,
         )
 
         # status.step("dripper_in", 3)  # UI 상태 발행용 — 비활성화
@@ -840,23 +991,59 @@ def main(args=None) -> None:
         # status.stage_done("bean_drop")  # UI 상태 발행용 — 비활성화
 
         # current_stage = "grinder"  # UI 상태 발행(status.error)용 — 비활성화
-        node.get_logger().info("[2/3] grinder: 분쇄 중...")
+        node.get_logger().info("[2/3] grinder: 분쇄 굵기 선택 대기...")
+        status.publish(
+            phase="GRIND_SELECT",
+            screen=3,
+            progress=34,
+            title="원하는 분쇄 굵기를 선택해 주세요",
+            message=(
+                "DI 13 굵게(3회전) · DI 14 중간 굵게(5회전) · "
+                "DI 15 중간 곱게(7회전) · DI 16 곱게(10회전)"
+            ),
+            busy=False,
+            waiting_physical_button=True,
+        )
+        grind_button = buttons.wait_for_button()
+        grind_option = GRIND_BY_BUTTON[grind_button]
+        grind_name = grind_option["name"]
+        grind_turns = int(grind_option["turns"])
+        status.set_grind_selection(grind_button, grind_name, grind_turns)
+        status.publish(
+            phase="GRIND_SELECTED",
+            screen=3,
+            progress=37,
+            title=f"{grind_name}를 선택했습니다",
+            message=(
+                f"물리 버튼 {grind_button} 입력을 확인했습니다. "
+                f"그라인더를 {grind_turns}회전합니다."
+            ),
+            busy=True,
+            button=grind_button,
+        )
+
+        node.get_logger().info(
+            f"[2/3] grinder: {grind_name}, {grind_turns}회전 분쇄 중..."
+        )
         status.publish(
             phase="GRINDER_MOVE",
-            screen=3,
-            progress=38,
-            title="그라인더로 가는 중",
-            message="그라인더 손잡이 위치로 이동한 뒤 원두를 분쇄합니다.",
+            screen=4,
+            progress=42,
+            title="그라인더로 이동하는 중",
+            message=(
+                f"{grind_name} 설정으로 원두를 분쇄합니다. "
+                f"그라인더 회전 수는 {grind_turns}회입니다."
+            ),
             busy=True,
         )
-        grinder()
+        grinder(grind_turns)
         # status.stage_done("grinder")  # UI 상태 발행용 — 비활성화
 
         # current_stage = "dripper_in"  # UI 상태 발행(status.error)용 — 비활성화
         node.get_logger().info("[3/3] dripper_in: 드립 추출 중...")
         status.publish(
             phase="FILTER_LOADING",
-            screen=4,
+            screen=5,
             progress=68,
             title="갈린 원두를 커피 필터에 넣는 중",
             message="분쇄 원두가 담긴 병을 집어 필터 위로 이동하고 있습니다.",
@@ -868,7 +1055,7 @@ def main(args=None) -> None:
         node.get_logger().info("커피 추출 시퀀스 완료.")
         status.publish(
             phase="COMPLETE",
-            screen=5,
+            screen=6,
             progress=100,
             title="커피 필터 투입이 완료되었습니다",
             message="커피 시스템 작업이 완료되었습니다.",
@@ -880,7 +1067,7 @@ def main(args=None) -> None:
         node.get_logger().error(f"실행 중 오류 발생: {error}")
         status.publish(
             phase="ERROR",
-            screen=6,
+            screen=7,
             progress=0,
             title="로봇 작업 오류",
             message=str(error),
