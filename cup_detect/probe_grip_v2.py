@@ -111,23 +111,23 @@ class ProbeGripContext:
     detect_enabled: bool = True
     sim_probe_x_mm: float = 150.0
     probe_x_depth_mm: float = 200.0
-    contact_force_n: float = 8.5
+    contact_force_n: float = 8.0
     contact_force_dir: float = -1.0  # +X 접근 반력은 -X → -1. 부호 뒤집으려면 +1.
     poll_period_s: float = 0.02
     settle_time_s: float = 0.6
     stiffness: list = field(
         default_factory=lambda: [200.0, 3000.0, 3000.0, 200.0, 200.0, 200.0]
     )  # X를 약하게(500→200): 접촉을 부드럽게, 부호감지는 그대로 유지
-    object_radius_mm: float = 45.0
+    object_radius_mm: float = 55.0
     grasp_y_standoff_mm: float = 100.0
-    grasp_y_offset_mm: float = 15.0
+    grasp_y_offset_mm: float = 0.0
     grasp_z_above_center_mm: float = 0.0
     retreat_z_mm: float = 100.0
     place_via_pose: list = field(
         default_factory=lambda: [779.0, -352.0, 400.0, 148.0, -90.0, -90.0]
     )  # 상승 후 place 전 경유(접근) 위치 (DR_BASE ABS, ZYZ)
     place_pose: list = field(
-        default_factory=lambda: [740.0, -600.0, 165.0, 125.0, -90.0, -90.0]
+        default_factory=lambda: [740.0, -600.0, 115.0, 125.0, -90.0, -90.0]
     )  # 파지·상승 후 이송할 목표(적재) 위치 (DR_BASE ABS, ZYZ)
     close_gripper_on_start: bool = True
     verify_grip: bool = True
@@ -467,6 +467,7 @@ def run_once(ctx: ProbeGripContext) -> dict:
         # 10. 상승 후 경유점 → 목표(적재) 위치로 이송.
         move_line(list(ctx.place_via_pose), "move to place via-waypoint")
         move_line(list(ctx.place_pose), "move to place target")
+        time.sleep(0.5)
         actuate_gripper("open")
         time.sleep(0.5)
 
@@ -510,18 +511,18 @@ def _ctx_from_params(node) -> Optional[ProbeGripContext]:
     p("close_gripper_on_start", True)
     p("sim_probe_x_mm", 150.0)
     p("probe_x_depth_mm", 200.0)
-    p("contact_force_n", 8.5)
+    p("contact_force_n", 8.0)
     p("contact_force_dir", -1.0)
     p("poll_period_s", 0.02)
     p("settle_time_s", 0.6)
     p("stiffness", [200.0, 3000.0, 3000.0, 200.0, 200.0, 200.0])
-    p("object_radius_mm", 45.0)
+    p("object_radius_mm", 55.0)
     p("grasp_y_standoff_mm", 100.0)
-    p("grasp_y_offset_mm", 15.0)
+    p("grasp_y_offset_mm", 0.0)
     p("grasp_z_above_center_mm", 0.0)
     p("retreat_z_mm", 100.0)
     p("place_via_pose", [779.0, -352.0, 400.0, 148.0, -90.0, -90.0])
-    p("place_pose", [740.0, -600.0, 165.0, 125.0, -90.0, -90.0])
+    p("place_pose", [740.0, -600.0, 165.0, 115.0, -90.0, -90.0])
     p("verify_grip", True)
     p("grip_settle_s", 1.5)
     p("pos_closed_empty", 0.7587)
