@@ -9,7 +9,8 @@
 #       않으므로 로봇 SDK가 없는 PC에서도 이 창만 띄워 원격 모니터링할 수 있다.
 #   구독: /system_monitor/status(String JSON -> snapshot.Snapshot),
 #         /system_monitor/log(String, 로그 1줄)
-#   발행: /system_monitor/cmd(String JSON, 제어 명령 — system_monitor._on_cmd 참고)
+#   발행: /system_monitor/cmd(String JSON, 제어 명령 — system_monitor._on_cmd 참고),
+#         /coffee_process/button_press(UInt8, 가상 버튼 — orchestrator가 직접 받는다)
 # 의존: PyQt5, rclpy, std_msgs, coffee_pipeline.{snapshot, process_state}
 # -------------------------------------------------------------
 # 설계 (CLAUDE.md §5)
@@ -36,7 +37,7 @@ from collections import deque
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-from std_msgs.msg import String
+from std_msgs.msg import String, UInt8
 
 from coffee_pipeline import process_state as ps
 from coffee_pipeline.snapshot import Snapshot
@@ -61,6 +62,14 @@ JOG_AXES = [("X", 6), ("Y", 7), ("Z", 8)]   # Jog.srv: 6~11 = X,Y,Z,rx,ry,rz
 DEFAULT_JOG_SPEED_PCT = 5
 JOINT_LIMITS_DEG = [360, 360, 150, 360, 360, 360]  # m0609.urdf 실측
 LOG_LEVELS = ["ALL", "INFO", "WARN", "ERROR"]
+# (버튼 라벨, system_monitor.GRIPPER_PRESETS 키). 폭·힘의 실제 값은
+# 컴퓨트박스 프리셋이고 gripper.py가 그 대응표를 갖고 있다.
+GRIPPER_PRESETS_UI = [
+    ("닫기 5mm", "close"),
+    ("열기 35mm", "open_cup"),
+    ("열기 70mm", "open_jar"),
+    ("열기 104mm", "open_wide"),
+]
 
 COLOR_OK = "#1e7d32"
 COLOR_WARN = "#b26a00"
@@ -124,6 +133,9 @@ class MonitorClient(Node):
         self.create_subscription(String, STATUS_TOPIC, self._on_status, qos)
         self.create_subscription(String, LOG_TOPIC, self._on_log, qos)
         self.cmd_pub = self.create_publisher(String, CMD_TOPIC, qos)
+        # 가상 버튼만 system_monitor를 거치지 않고 orchestrator에 직접 간다 —
+        # 모니터가 중계할 게 없고(로봇을 안 만짐), 모니터가 죽어도 눌러야 하므로.
+        self.button_pub = self.create_publisher(UInt8, ps.BUTTON_PRESS_TOPIC, qos)
 
     def _on_status(self, msg):
         try:
@@ -160,6 +172,12 @@ class MonitorClient(Node):
 
     def jog_stop(self, axis):
         self._cmd(cmd="jog_stop", axis=int(axis))
+
+    def gripper(self, preset):
+        self._cmd(cmd="gripper", preset=preset)
+
+    def press_button(self, number):
+        self.button_pub.publish(UInt8(data=int(number)))
 
 
 class Dashboard(QMainWindow):
@@ -380,19 +398,36 @@ class Dashboard(QMainWindow):
                 store.append(dot)
         # 공정 버튼 (DRL이 get_digital_input(n)으로 읽는 그 신호).
         # 토픽 배열 인덱스 = n - 1 (data[0] = DI1).
+        # "누르기"는 물리 버튼과 같은 자리에 서므로 제어 게이트를 걸지 않는다
+        # (물리 버튼도 게이트가 없다). 로봇을 직접 움직이는 명령이 아니라
+        # orchestrator가 기다리는 선택지를 답해줄 뿐이다.
         self.leds_button, self.lbls_button = {}, {}
         for row_i, (number, label) in enumerate(sorted(ps.DI_LABELS.items())):
             dot = QLabel()
             dot.setStyleSheet(led(COLOR_IDLE))
             name = QLabel(f"DI{number}  {label}")
+            press = QPushButton("누르기")
+            press.setToolTip(f"{ps.BUTTON_PRESS_TOPIC} 로 DI{number} 발행")
+            press.clicked.connect(lambda _checked, n=number: self.on_press_button(n))
             grid.addWidget(dot, 2 + row_i, 0)
-            grid.addWidget(name, 2 + row_i, 1, 1, 16)
+            grid.addWidget(name, 2 + row_i, 1, 1, 13)
+            grid.addWidget(press, 2 + row_i, 14, 1, 3)
             self.leds_button[number] = dot
             self.lbls_button[number] = name
 
+        row_g = 2 + len(ps.DI_LABELS)
         self.lbl_gripper = QLabel("--")
-        grid.addWidget(QLabel("RG2"), 2 + len(ps.DI_LABELS), 0)
-        grid.addWidget(self.lbl_gripper, 2 + len(ps.DI_LABELS), 1, 1, 16)
+        grid.addWidget(QLabel("RG2"), row_g, 0)
+        grid.addWidget(self.lbl_gripper, row_g, 1, 1, 16)
+
+        # 그리퍼 개폐 테스트 — DO 1/2 접점만 건드린다(모션 아님). 다만 공정
+        # 도중에 열면 물건을 떨어뜨리므로 제어 게이트 뒤에 둔다.
+        self.gripper_buttons = []
+        for col, (label, preset) in enumerate(GRIPPER_PRESETS_UI):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked, p=preset: self.on_gripper(p))
+            grid.addWidget(button, row_g + 1, 1 + col * 4, 1, 4)
+            self.gripper_buttons.append(button)
         return box
 
     def _build_log_panel(self):
@@ -419,7 +454,8 @@ class Dashboard(QMainWindow):
 
     def _apply_control_gate(self, enabled):
         for widget in ([self.btn_start, self.btn_stop, self.btn_manual,
-                        self.btn_auto, self.sld_speed] + self.jog_buttons):
+                        self.btn_auto, self.sld_speed]
+                       + self.jog_buttons + self.gripper_buttons):
             widget.setEnabled(enabled)      # E-Stop은 절대 비활성화하지 않는다
 
     def on_control_toggled(self, enabled):
@@ -446,6 +482,14 @@ class Dashboard(QMainWindow):
     def on_jog(self, axis, sign):
         if self.node:
             self.node.jog(axis, sign * self.sld_speed.value())
+
+    def on_press_button(self, number):
+        if self.node:
+            self.node.press_button(number)
+
+    def on_gripper(self, preset):
+        if self.node:
+            self.node.gripper(preset)
 
     def on_jog_stop(self, axis):
         if self.node:

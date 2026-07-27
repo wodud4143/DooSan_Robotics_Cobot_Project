@@ -27,7 +27,7 @@ ROBOT_ID = "dsr01"
 ROBOT_MODEL = "m0609"
 
 # 티치펜던트에 등록된 이름 (없으면 set_tool_tcp()가 여기서 멈춘다)
-TOOL_NAME = "Tool Weight_gripper"
+TOOL_NAME = "Tool Weight123"
 TCP_NAME = "GripperDA_v1"
 
 # 전역 모션 파라미터 (원본 DRL 하단 설정값)

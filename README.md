@@ -24,7 +24,7 @@ M0609 + OnRobot RG2 핸드드립 시스템의 **모듈 3개를 한 프로세스/
 ┌───────────────────────────────┐  /coffee_process/state   ┌────────────────────┐
 │ orchestrator (모션, 유일한 DSR) │ ───────────────────────▶ │  system_monitor     │
 │  Robot ─ Gripper ─ CoffeeSteps │   (TRANSIENT_LOCAL)      │  로봇 상태 폴링·안전  │
-│         └ probe_grip.run_once  │                          │  판정·스텝 감시      │
+│  (probe_grip은 별도 단독 실행)  │                          │  판정·스텝 감시      │
 └───────────────────────────────┘                          └─────────┬──────────┘
         │ DSR 서비스/토픽 (모션)                     ~/status ~/log   │  ▲ ~/cmd
         ▼                                                            ▼  │
@@ -33,7 +33,9 @@ M0609 + OnRobot RG2 핸드드립 시스템의 **모듈 3개를 한 프로세스/
 
 - **모션 명령을 내는 프로세스는 orchestrator 하나뿐**이다. `DSR_ROBOT2`는 전역
   노드(`DR_init.__dsr__node`)를 공유하므로 두 모듈이 각자 노드를 만들면 서로
-  덮어쓴다 → `Robot` 객체 하나를 만들어 `CoffeeSteps`와 `probe_grip`에 넘긴다.
+  덮어쓴다 → `Robot` 객체 하나를 만들어 `CoffeeSteps`에 넘긴다.
+  (전역 대입은 반드시 모듈 레벨 `robot.bind_dsr_node()`로 — 클래스 안에서 쓰면
+  이름 맹글링으로 `_Robot__dsr__node`에 들어가 노드가 None으로 남는다.)
 - 모니터는 **구독 전용 + 게이트 걸린 제어**라 공존해도 안전하다. 단
   `control_enabled:=true`로 켜면 모니터도 jog/stop을 낼 수 있으니 실기 중에는
   끄고 쓰는 게 기본.
@@ -75,11 +77,20 @@ ros2 run coffee_pipeline probe_grip --ros-args -p arm:=true -p detect_enabled:=f
 
 ## 3. 공정 플로우 (= `process_state.STEPS`, 단일 진실 소스)
 
+공정은 **3단계로 확정**됐다 (2026-07-27). 컵 접촉 탐지(`probe_grip`)는 분리했다.
+
 ```
-INIT → HOME → SELECT_BEAN → BEAN_DROP → SELECT_GRIND → GRINDING
-     → CUP_DETECT → CUP_GRIP → CUP_PLACE          (probe_grip.run_once)
-     → DRIP_PICK → DRIPPING → WAIT_TAP → DRIP_RETURN → DONE
+INIT → HOME
+  1단계 원두      SELECT_BEAN → BEAN_DROP        (스푼 파지 → 그라인더 투입)
+  2단계 그라인딩   SELECT_GRIND → GRINDING        (손잡이 파지 → 회전 분쇄)
+  3단계 운반      BOTTLE_PICK → BOTTLE_MOVE → WAIT_TAP → BOTTLE_RETURN
+                                                 (병 파지 → 이송/붓기 → 힘제어 외력 감지)
+→ DONE
 ```
+
+4~6단계를 붙일 때: `process_state.STEPS`의 `DONE` 앞에 스텝 줄을 추가하고,
+`CoffeeSteps`에 메서드를 추가한 뒤 `orchestrator.run_cycle`의 표시된 자리에서 호출.
+`test_flow_contract.FLOW`도 같이 고친다(안 고치면 테스트가 깨진다 — 의도된 게이트).
 
 - 순서를 바꾸려면 `process_state.STEPS` 리스트만 고치면 된다. 진행률·대시보드
   칩·모니터의 "스텝 건너뜀 경고"가 전부 따라온다. (`test_flow_contract.py`가
@@ -87,16 +98,39 @@ INIT → HOME → SELECT_BEAN → BEAN_DROP → SELECT_GRIND → GRINDING
 - `SELECT_*`는 DI 13~16 물리 버튼 대기(블로킹), `WAIT_TAP`은 사람이 병을 칠
   때까지 외력 대기(블로킹).
 
+### 3-1. 물리 버튼 없이 누르기 (가상 버튼)
+
+컨트롤박스에 손이 안 닿거나 배선 전에 플로우만 돌려볼 때, `SELECT_*` 대기를
+토픽으로도 푼다. 물리 버튼과 완전히 같은 자리에 선다.
+
+```bash
+ros2 topic pub --once /coffee_process/button_press std_msgs/msg/UInt8 "{data: 13}"
+```
+
+대시보드 "5. IO / 그리퍼" 패널의 **누르기** 버튼이 이걸 그대로 쏜다. 물리 버튼도
+게이트가 없으므로 이 버튼도 "제어 활성화"와 무관하게 항상 눌린다 — 로봇을 직접
+움직이는 명령이 아니라 orchestrator가 기다리는 선택지를 답하는 것이기 때문.
+
+값은 13~16만 받는다(그 외는 WARN 후 무시). 래치는 1개라 연달아 보내면 마지막
+것만 남고, 대기 중이 아닐 때 보낸 것은 다음 `SELECT_*`에서 소비된다.
+
+### 3-2. 그리퍼 개폐 테스트 (대시보드)
+
+같은 패널의 **닫기 5mm / 열기 35·70·104mm** 버튼. `system_monitor`가
+`io/set_ctrl_box_digital_output`으로 DO 1/2 조합(= 컴퓨트박스 프리셋)을 쓴다 —
+조합표는 `gripper.py`가 단일 진실 소스다. 모션이 아니라 접점 출력이지만 공정
+중에 열면 물건을 떨어뜨리므로 **"제어 활성화" 게이트 뒤**에 있다.
+
 ## 4. 통합하면서 내린 결정 (뒤집고 싶으면 여기부터)
 
 | # | 결정 | 근거 | 뒤집는 법 |
 |---|---|---|---|
-| 1 | 컵 파지(CUP_*)를 **분쇄 후 · 드립 전**에 넣음 | 컵을 드리퍼 밑에 먼저 놓는다고 **가정**. 원본 두 모듈은 서로 순서를 모른다 | `STEPS`에서 CUP_* 3개 위치 이동 + `orchestrator.run_cycle` 호출 순서 |
+| 1 | 컵 파지(probe_grip)를 공정에서 **분리** (2026-07-27) | 공정을 원두·그라인딩·운반 3단계로 고정. 컵 탐지는 단독 노드로만 실행 | `STEPS`에 CUP_* 3개 추가 + probe_grip의 `say()`를 `report.set`으로 되돌리고 `run_cycle`에서 호출 |
 | 2 | TCP 전환은 `Robot.apply_tcp()`(DRL 경유) 하나로 통일 | 커피 노드 실측: `set_tcp` 서비스는 AUTO 모드에서 100% 거부. probe 원본은 "이미 그 TCP였다"라 안 밟았을 뿐으로 보임 | probe에서만 서비스 호출로 되돌리기 (권장 안 함) |
 | 3 | 그리퍼 명령 채널을 파라미터로 (`digital_output` 기본) | 커피=DO 접점, probe=`/onrobot/sendCommand`. **한 실행에서 섞지 말 것** | `-p gripper_channel:=service` |
 | 4 | 파지 판정을 커피 쪽 `grip_close` 지점에도 넣고 실패 시 `GripFailed` | GRIP_DETECTION §4: 놓친 채 이동하면 낙하 | `-p verify_grip:=false` (판정 없이 진행) |
 | 5 | 웹UI 상태 토픽(`/coffee_system/status`) 제거, `/coffee_process/state`로 일원화 | 상태 채널 2개는 곧 서로 어긋난다. 모니터가 후자를 쓴다 | 아래 §8 참고 |
-| 6 | `dripper_in()` 안의 외력 대기를 그대로 유지 | 사람이 병을 치는 게 공정의 일부 | `CoffeeSteps.wait_for_external_force` 호출부 |
+| 6 | `transfer_grounds()`(구 `dripper_in`) 안의 외력 대기를 그대로 유지 | 사람이 병을 치는 게 공정의 일부 | `CoffeeSteps.wait_for_external_force` 호출부 |
 
 ## 5. 튜닝 필요 요소 (실기에서 다시 맞춰야 하는 값)
 
@@ -108,9 +142,9 @@ INIT → HOME → SELECT_BEAN → BEAN_DROP → SELECT_GRIND → GRINDING
 |---|---|---|---|---|
 | `SPOON_J/L`, `GRINDER_J/L`, `HANDLE_J/L`, `BOTTLE_*`, `DRIP_J/L`, `HOME_J` | `coffee_steps.py` 상단 | System.drvar 원본 | 교시 | 그라인더·드리퍼·병·스푼 거치대를 옮겼을 때 → 티치펜던트 재교시 |
 | `GRIND_ARC_VIA/END`, `GRIND_USER_COORD=101` | `coffee_steps.py` | 원본 | 교시 | 사용자 좌표계 101이 컨트롤러에 없으면 movec가 실패 |
-| `cup_detection_ready_xyz` `[300,-600,110]` | orchestrator 파라미터 | probe 기본값 | 추정 | **컵 놓는 위치가 바뀔 때마다.** Z=110은 컵 몸통 중앙 높이 |
-| `cup_grasp_orientation` `[-90,90,90]` | orchestrator 파라미터 | probe 기본값 | 추정 | 측면 파지 손목 자세. 그리퍼가 컵에 비스듬히 닿으면 여기부터 |
-| `cup_place_pose` / `cup_place_via_pose` | orchestrator 파라미터 | probe 기본값 | 추정 | 컵을 내려놓을 자리(드리퍼 아래?) — **결정 1과 함께 확정 필요** |
+| `detection_ready_xyz` `[300,-600,110]` | probe_grip 파라미터(단독) | probe 기본값 | 추정 | **컵 놓는 위치가 바뀔 때마다.** Z=110은 컵 몸통 중앙 높이 |
+| `grasp_orientation` `[-90,90,90]` | probe_grip 파라미터(단독) | probe 기본값 | 추정 | 측면 파지 손목 자세. 그리퍼가 컵에 비스듬히 닿으면 여기부터 |
+| `place_pose` / `place_via_pose` | probe_grip 파라미터(단독) | probe 기본값 | 추정 | 컵을 내려놓을 자리. 공정 재통합 시 재확정 |
 
 ### 5-2. 접촉 탐지 (probe_grip) — 가장 예민한 부분
 | 값 | 기본 | 검증 | 의미 · 증상 |
@@ -143,6 +177,8 @@ INIT → HOME → SELECT_BEAN → BEAN_DROP → SELECT_GRIND → GRINDING
 | `FORCE_SETTLE_SEC` / `FORCE_BASELINE_SAMPLES` / `FORCE_CONFIRM_SAMPLES` | 0.6 s / 20 / 2 | 추정 | move_periodic 잔류 진동 대비. 오탐 잦으면 confirm 늘리기 |
 | `GRIND_BY_BUTTON` turns (3/5/7/10) · `DEGREES_PER_GRINDER_TURN=360` | 원본 | 추정 | 실제 분쇄 굵기와의 대응은 관능 확인 필요 |
 | `GRIND_STIFFNESS` | `[1500,1500,2500,150,150,200]` | 원본 | 손잡이가 튀면 낮춘다 |
+| `GRIND_PROGRESS_POLL_SEC` | 0.10 s | 추정 | 분쇄 중 회전량 측정 주기. 낮추면 `get_current_posx`/`check_motion` 서비스 호출이 모션에 부하가 될 수 있다 |
+| `GRIND_START_TIMEOUT_SEC` | 2.0 s | 추정 | `amovec` 후 이 안에 BUSY를 못 보면 측정을 접고 `mwait(0)`로만 대기 |
 | `DRIP_PERIODIC_*` (amp 2.0°, period 0.3, repeat 5) | 원본 | 추정 | 추출 흔들기 강도/횟수 |
 | `DRIP_TCP_NAME = "joint4"` | 원본 | 교시 | 컨트롤러에 이 TCP가 없으면 전환 실패 → 기본 TCP로 흔든다(경고 로그) |
 | `VELJ/ACCJ/VELX/ACCX` | 20/35/80·25/300·100 | 원본 | 실기 첫 실행은 더 낮춰서 |
@@ -174,6 +210,12 @@ INIT → HOME → SELECT_BEAN → BEAN_DROP → SELECT_GRIND → GRINDING
 
 - [ ] 통합본으로 실기 1 사이클 완주 — **아직 로봇에서 돌려본 적 없다.** 빌드와
       로봇 없는 테스트(8개)만 통과한 상태.
+- [ ] **분쇄 원호 진행 방향 판정** — `_grind_arc`는 "현재점 → `GRIND_ARC_VIA`"
+      방향으로 회전 방향을 정한다. `GRIND_READY_J` 직후 TCP가 좌표계 101에서
+      경유점과 거의 정반대(Δ≈±180°)에 있으면 부호가 뒤집혀 진행률이 0%에
+      붙박인다(모션 자체는 정상). 실기 1회차에 로그로 확인할 것.
+- [ ] `get_current_posx(ref=101)`를 10 Hz로 폴링하는 것이 컴플라이언스 원호
+      모션에 부하가 되는지 (서비스 호출이 `spin_until_future_complete` 블로킹)
 - [ ] `probe_grip`이 커피 시퀀스 뒤에 이어질 때의 시작 자세(`approach_joint`)
       안전성 — 분쇄 종료 자세에서 바로 이 관절자세로 가도 되는지
 - [ ] 스푼/손잡이/병에 대한 grip 비트 신뢰도 (5-3 마지막 줄)

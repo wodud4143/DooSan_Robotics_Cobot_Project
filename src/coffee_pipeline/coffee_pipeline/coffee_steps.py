@@ -55,6 +55,14 @@ GRIND_USER_COORD = 101          # 티치펜던트에 등록된 사용자 좌표�
 GRIND_STIFFNESS = [1500.0, 1500.0, 2500.0, 150.0, 150.0, 200.0]
 GRIND_ARC_VIA = [0.0, -124.5, -5.0, 90.0, -179.99, 88.27]
 GRIND_ARC_END = [-124.5, 0.0, -5.0, 90.0, -179.99, 88.27]
+GRIND_PROGRESS_POLL_SEC = 0.10  # 회전량 측정 주기. 낮추면 서비스 호출 부하가 는다
+GRIND_START_TIMEOUT_SEC = 2.0   # amovec가 실제로 움직이기 시작할 때까지 기다리는 한계
+
+
+def _wrap_pi(angle):
+    """각도차를 [-pi, pi)로 정규화. 원호가 ±180°를 넘을 때 부호 튐 방지."""
+    return (float(angle) + math.pi) % (2.0 * math.pi) - math.pi
+
 
 # --- 드립 후 "병 두드림" 외력 감지 ---------------------------------------
 FORCE_TRIGGER_N = 4.0           # 기준 대비 이만큼 변하면 사람이 쳤다고 판정
@@ -150,10 +158,66 @@ class CoffeeSteps:
         d.wait(1.0)
         self._movej(HOME_J)
 
+    def _grind_arc(self, grind_turns):
+        """원호를 돌리면서 **실제** 회전량을 진행률로 보고한다 (블로킹).
+
+        블로킹 movec 한 방이면 수십 초 동안 보고가 끊겨 모니터가 "스텝 정체"로
+        본다. amovec로 던져 놓고 좌표계 101의 X/Y 각도를 폴링해 누적한다 —
+        컴플라이언스 때문에 명령 각도와 실제 각도가 어긋나므로 실측이 맞다.
+        """
+        d = self.d
+        via_angle = math.atan2(GRIND_ARC_VIA[1], GRIND_ARC_VIA[0])
+
+        pose, _ = d.get_current_posx(ref=GRIND_USER_COORD)
+        last = math.atan2(pose[1], pose[0])
+        # 현재점 -> 경유점 방향이 곧 원호 진행 방향.
+        # UNVERIFIED: 시작 자세가 경유점과 거의 정반대(Δ≈±180°)면 부호가 뒤집힌다.
+        #   GRIND_READY_J 자세에서 실기 확인 필요 (README §미검증).
+        direction = -1.0 if _wrap_pi(via_angle - last) < 0.0 else 1.0
+
+        d.amovec(d.posx(GRIND_ARC_VIA), d.posx(GRIND_ARC_END), radius=0.0,
+                 ref=GRIND_USER_COORD,
+                 angle=[DEGREES_PER_GRINDER_TURN * grind_turns, 0.0],
+                 ra=d.DR_MV_RA_OVERRIDE)
+
+        net = 0.0
+        travelled = 0.0
+        moving = False
+        start_deadline = time.monotonic() + GRIND_START_TIMEOUT_SEC
+        while rclpy.ok():
+            state = d.check_motion()          # 서비스 실패 시 -1
+            pose, _ = d.get_current_posx(ref=GRIND_USER_COORD)
+            if state < 0 or pose is None:
+                self.log.warning("분쇄 진행률 측정 실패 — 모션 종료만 기다립니다.")
+                break
+
+            angle = math.atan2(pose[1], pose[0])
+            net += direction * _wrap_pi(angle - last)
+            last = angle
+            # 순증분을 그대로 더한다(진동은 상쇄됨). 전진분만 골라 더하면
+            # 왕복 진동의 복귀 스트로크가 매번 새 진행량으로 잡혀 부풀려진다.
+            # 표시는 뒤로 가지 않게 최대값만 유지.
+            travelled = max(travelled, net)
+            turns = min(travelled / (2.0 * math.pi), float(grind_turns))
+            self._say("GRINDING", f"{turns:.1f}/{grind_turns}회전 분쇄 중",
+                      progress_in_step=0.2 + 0.75 * turns / grind_turns)
+
+            if state != d.DR_STATE_IDLE:
+                moving = True
+            elif moving:                      # 움직였다가 멈춤 = 원호 완료
+                break
+            elif time.monotonic() > start_deadline:
+                self.log.warning("amovec 시작을 확인하지 못했습니다 — 모션 종료만 기다립니다.")
+                break
+            time.sleep(GRIND_PROGRESS_POLL_SEC)
+
+        d.mwait(0)                            # 이미 끝났으면 즉시 리턴
+
     def grinder(self, grind_turns):
         """선택된 회전 수만큼 그라인더 손잡이를 돌려 분쇄."""
         d = self.d
-        grind_angle = DEGREES_PER_GRINDER_TURN * grind_turns
+        if grind_turns <= 0:
+            raise ValueError(f"그라인더 회전 수는 1 이상이어야 합니다: {grind_turns}")
         self._say("GRINDING", f"손잡이 파지 ({grind_turns}회전)")
         self._movej(HANDLE_J)
         self.gripper.open_jar()
@@ -166,15 +230,14 @@ class CoffeeSteps:
         d.task_compliance_ctrl()
         d.set_stiffnessx(GRIND_STIFFNESS, time=0.5)
         try:
-            # ori/app_type 키워드는 실제 movec() 시그니처에 없어 원본에서 제거된 상태.
-            d.movec(d.posx(GRIND_ARC_VIA), d.posx(GRIND_ARC_END), radius=0.0,
-                    ref=GRIND_USER_COORD, angle=[grind_angle, 0.0],
-                    ra=d.DR_MV_RA_OVERRIDE)
+            # ori/app_type 키워드는 실제 amovec() 시그니처에 없다 (원본에서 제거됨).
+            self._grind_arc(grind_turns)
         finally:
+            # 예외로 빠져나가도 손잡이를 40N으로 문 채 멈추면 안 된다.
             d.release_compliance_ctrl()
+            self.gripper.open_jar()
 
         self._say("GRINDING", "분쇄 완료", progress_in_step=0.95)
-        self.gripper.open_jar()
 
     def transfer_grounds(self, on_wait_tap=None):
         """3단계: 갈린 원두 운반. 병 파지 -> 드리퍼 위 주기 운동 -> 외력 감지 -> 복귀.

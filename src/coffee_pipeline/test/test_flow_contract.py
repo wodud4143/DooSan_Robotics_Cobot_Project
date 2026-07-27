@@ -16,13 +16,16 @@ import re
 from coffee_pipeline import process_state as ps
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "coffee_pipeline"
-MOTION_MODULES = ("coffee_steps.py", "probe_grip.py", "orchestrator.py")
+# probe_grip은 공정에서 분리돼 자체 로그만 남긴다(스텝 계약 대상 아님).
+MOTION_MODULES = ("coffee_steps.py", "orchestrator.py")
 
 # orchestrator가 실제로 밟는 순서 (README §플로우와 같아야 한다)
 FLOW = [
-    "INIT", "HOME", "SELECT_BEAN", "BEAN_DROP", "SELECT_GRIND", "GRINDING",
-    "CUP_DETECT", "CUP_GRIP", "CUP_PLACE", "DRIP_PICK", "DRIPPING",
-    "WAIT_TAP", "DRIP_RETURN", "DONE",
+    "INIT", "HOME",
+    "SELECT_BEAN", "BEAN_DROP",                                  # 1단계 원두
+    "SELECT_GRIND", "GRINDING",                                  # 2단계 그라인딩
+    "BOTTLE_PICK", "BOTTLE_MOVE", "WAIT_TAP", "BOTTLE_RETURN",   # 3단계 운반
+    "DONE",
 ]
 
 

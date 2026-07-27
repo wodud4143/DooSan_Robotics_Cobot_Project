@@ -167,6 +167,14 @@ class Gripper:
         self.close()
         time.sleep(self.settle_s if settle_s is None else settle_s)
         held, reason = self.verify_grip()
-        (self.log.info if held else self.log.warning)(
-            f"grip verify [{what}]: held={held} ({reason})")
+        # 한 줄에서 info/warning을 골라 부르면 안 된다. rclpy는 호출 지점
+        # (파일·줄·함수)마다 severity를 캐시해 두고, 같은 줄에서 다른 severity로
+        # 다시 부르면 ValueError("Logger severity cannot be changed between
+        # calls.")를 던진다 — 첫 파지는 성공(INFO), 다음 파지는 실패(WARN)인
+        # 순간 공정이 통째로 죽었던 실측 버그다. 분기마다 줄을 따로 준다.
+        message = f"grip verify [{what}]: held={held} ({reason})"
+        if held:
+            self.log.info(message)
+        else:
+            self.log.warning(message)
         return held, reason

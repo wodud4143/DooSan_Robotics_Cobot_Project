@@ -107,7 +107,7 @@ def test_process_panel_tracks_step(gui):
     assert ps.STEP_LABEL["GRINDING"] in window.lbl_step.text()
     current = window.chips[ps.STEP_INDEX["GRINDING"]].styleSheet()
     before = window.chips[ps.STEP_INDEX["SELECT_BEAN"]].styleSheet()
-    after = window.chips[ps.STEP_INDEX["DRIPPING"]].styleSheet()
+    after = window.chips[ps.STEP_INDEX["BOTTLE_MOVE"]].styleSheet()
     assert current != before and current != after   # 현재/완료/대기가 구분됨
 
     # 버튼 대기 스텝이면 해당 DI 램프가 "대기중"으로 강조된다

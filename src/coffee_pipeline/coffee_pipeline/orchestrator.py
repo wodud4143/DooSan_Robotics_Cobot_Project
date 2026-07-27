@@ -19,17 +19,25 @@
 # 컵 접촉 탐지(probe_grip)는 이 공정에서 분리했다 — 단독 실행으로만 돌린다:
 #   ros2 run coffee_pipeline probe_grip --ros-args -p arm:=true
 #
+# 단계 실패 처리 (2026-07-27 확정): 예외가 나면 노드를 죽이지 않는다.
+# run_stage()가 정지 -> 사람에게 알리고 DI13(재시도)/DI16(중단) 대기 -> 재시도는
+# steps.home()부터 다시 시작한다. 재시도 전 현장(그리퍼에 든 물건, 흘린 원두)
+# 정리는 사람 책임 — 로봇은 자기가 뭘 들고 있었는지 모르므로 자동 복구는 하지 않는다.
+#
 # 남은 결정(TODO 플로우):
-#   1. 파지 실패(GripFailed) 시 재시도/중단/사람 호출 중 무엇을 할지
-#   2. 사이클 반복 / 중단 요청(외부 토픽) 처리
-#   3. 예외 후 복구 자세(홈 복귀)를 자동으로 할지 사람이 확인 후 할지
+#   1. 사이클 반복 / 중단 요청(외부 토픽) 처리
+#   2. 재시도 최대 횟수를 둘지 (지금은 사람이 버튼을 누르는 구조라 무한 대기만 있음)
 # =============================================================
+
+import time
 
 import rclpy
 
-from coffee_pipeline.buttons import BEAN_BY_BUTTON, GRIND_BY_BUTTON, PhysicalButtonInput
+from coffee_pipeline.buttons import (
+    ABORT_BUTTON, BEAN_BY_BUTTON, GRIND_BY_BUTTON, PhysicalButtonInput, RETRY_BUTTON,
+)
 from coffee_pipeline.coffee_steps import CoffeeSteps
-from coffee_pipeline.gripper import GripFailed, Gripper
+from coffee_pipeline.gripper import Gripper
 from coffee_pipeline.process_state import STEP, ProcessReporter
 from coffee_pipeline.robot import Robot, create_node
 
@@ -54,44 +62,68 @@ def wait_selection(node, buttons, report, step, table, prompt):
     return button, choice
 
 
-def run_cycle(node, robot, gripper, steps, buttons, report, get):
-    """1 사이클. 예외는 그대로 올려서 main()의 핸들러가 처리한다."""
+def run_stage(name, fn, node, robot, steps, buttons, report):
+    """1개 공정 단계 실행 + 실패 시 사람 개입 재시도 루프.
+
+    실패(GripFailed 등 어떤 예외든) -> 정지 -> report.error로 재시도/중단
+    버튼을 안내 -> 대기. RETRY_BUTTON(DI13)=재시도(steps.home()부터 다시),
+    ABORT_BUTTON(DI16)=중단(예외를 그대로 올려 main()의 핸들러로).
+    현장(그리퍼에 든 물건, 흘린 원두) 정리는 사람 책임 — 로봇은 실패 시점에
+    뭘 들고 있었는지 모르므로 여기서 자동으로 열거나 되돌리지 않는다.
+    """
+    while True:
+        t0 = time.monotonic()
+        try:
+            result = fn()
+            elapsed = round(time.monotonic() - t0, 1)
+            node.get_logger().info(f"[{name}] {elapsed}s")
+            return result, elapsed
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:
+            node.get_logger().error(f"[{name}] 실패: {error}")
+            report.error(
+                f"{name} 실패: {error} "
+                f"(현장 정리 후 DI{RETRY_BUTTON}=재시도 DI{ABORT_BUTTON}=중단)")
+            _safe_stop(node, robot)
+            if buttons.wait_for_button() == ABORT_BUTTON:
+                raise
+            steps.home()
+
+
+def run_cycle(node, robot, steps, buttons, report):
+    """확정 3단계 1 사이클. 각 단계는 run_stage로 감싸 재시도 가능."""
     report.set(STEP.INIT, "Tool/TCP 설정")
     robot.apply_motion_defaults()
     robot.set_tool_tcp()
 
     steps.home()
 
+    # --- 1단계: 원두 (스푼 파지 -> 그라인더 투입) ---
     _, bean = wait_selection(node, buttons, report, STEP.SELECT_BEAN,
                              BEAN_BY_BUTTON, "원두를 선택하세요 (DI 13~16)")
-    steps.bean_drop()
+    _, t_bean = run_stage("BEAN_DROP", steps.bean_drop, node, robot, steps, buttons, report)
 
+    # --- 2단계: 그라인딩 (손잡이 파지 -> 회전 분쇄) ---
     _, grind = wait_selection(node, buttons, report, STEP.SELECT_GRIND,
                               GRIND_BY_BUTTON, "분쇄 굵기를 선택하세요 (DI 13~16)")
-    steps.grinder(int(grind["turns"]))
+    _, t_grind = run_stage("GRINDING", lambda: steps.grinder(int(grind["turns"])),
+                           node, robot, steps, buttons, report)
 
-    # TODO(플로우 2): 컵 파지 위치가 공정 어디에 들어가는지 확정할 것.
-    #   지금은 "분쇄 후 · 드립 전"에 컵을 집어 place_pose에 놓는다는 가정.
-    if get("run_cup_pick"):
-        ctx = probe_grip.ProbeGripContext(
-            robot=robot, gripper=gripper, report=report,
-            detection_ready_xyz=[float(v) for v in get("cup_detection_ready_xyz")],
-            grasp_orientation=[float(v) for v in get("cup_grasp_orientation")],
-            detect_enabled=bool(get("cup_detect_enabled")),
-            place_pose=[float(v) for v in get("cup_place_pose")],
-            place_via_pose=[float(v) for v in get("cup_place_via_pose")],
-            verify_grip=bool(get("verify_grip")),
-        )
-        result = probe_grip.run_once(ctx)
-        if not result["found"]:
-            # TODO(플로우 1): 컵이 없을 때 — 사람 호출? 다음 위치 재탐색? 중단?
-            raise RuntimeError(f"컵을 찾지 못했습니다: {result['reason']}")
-        if not result["grip_ok"]:
-            raise GripFailed(f"컵 파지 실패: {result['reason']}")
+    # --- 3단계: 갈린 원두 운반 (병 파지 -> 이송/붓기 -> 외력 감지 -> 복귀) ---
+    detected_n, t_bottle = run_stage("BOTTLE_MOVE", steps.transfer_grounds,
+                                     node, robot, steps, buttons, report)
 
-    detected_n = steps.dripper_in()
-    report.set(STEP.DONE, f"완료 (외력 {detected_n:.1f} N 확인)")
-    return {"bean": bean["id"], "grind": grind["id"], "tap_force_n": detected_n}
+    # --- 4~6단계 추가 지점 ---
+    #   4) 핸드드립   물컵 파지 -> move_spiral 드립      run_stage("HAND_DRIP", steps.hand_drip, ...)
+    #   5) 컵 탐지    접촉 탐지 -> 고객 컵 목표로 이동    steps.serve_cup()   (probe_grip 복귀)
+    #   6) 서빙      필터 제거 -> 커피 병 -> 컵에 붓기   steps.pour_to_cup()
+    # 스텝 키/이름 충돌/좌표 예약표는 docs/plans/2026-07-27-full-6-stage-flow.md.
+    # STEPS에도 같은 순서로 키를 추가해야 진행률·대시보드가 맞는다.
+
+    timing = {"BEAN_DROP": t_bean, "GRINDING": t_grind, "BOTTLE_MOVE": t_bottle}
+    report.set(STEP.DONE, f"완료 (외력 {detected_n:.1f} N 확인, 단계별 소요 {timing} s)")
+    return {"bean": bean["id"], "grind": grind["id"], "tap_force_n": detected_n, "timing": timing}
 
 
 def main(args=None):
@@ -114,16 +146,9 @@ def main(args=None):
     buttons = PhysicalButtonInput(node, robot.dsr.get_digital_input)
 
     try:
-        summary = run_cycle(node, robot, gripper, steps, buttons, report, get)
+        summary = run_cycle(node, robot, steps, buttons, report)
         node.get_logger().info(f"사이클 완료: {summary}")
-        # TODO(플로우 3): 여기서 while로 감아 사이클 반복 / 중단 요청 수신.
-
-    except GripFailed as error:
-        # 놓친 채 다음 모션으로 가면 낙하한다 -> 즉시 정지하고 사람에게 넘긴다.
-        node.get_logger().error(f"파지 실패로 중단: {error}")
-        report.error(str(error))
-        _safe_stop(node, robot)
-        # TODO(플로우 1): 재시도 정책을 넣는다면 여기 (열고 -> 재접근 -> 재파지).
+        # TODO(플로우 2): 여기서 while로 감아 사이클 반복 / 중단 요청 수신.
 
     except KeyboardInterrupt:
         node.get_logger().warning("사용자 중단(Ctrl-C) — 모션 정지")
@@ -131,12 +156,13 @@ def main(args=None):
         _safe_stop(node, robot)
 
     except Exception as error:
+        # 단계 내 실패(GripFailed 등)는 run_stage가 먼저 잡아 재시도/중단을
+        # 물어본다 — 여기까지 올라온 건 사람이 ABORT_BUTTON으로 중단을 택한 경우다.
         node.get_logger().error(f"실행 중 오류: {type(error).__name__}: {error}")
         report.error(f"{type(error).__name__}: {error}")
         _safe_stop(node, robot)
         raise
-        # TODO(플로우 4): 정지 후 자동 홈 복귀를 할지 결정. 지금은 '그 자리에
-        #   멈춘 채 사람 확인'이 기본 — 장애물 상황을 모르는 채 움직이면 위험.
+        # 정지 후 자동 홈 복귀는 하지 않는다 — 장애물 상황을 모르는 채 움직이면 위험.
 
     finally:
         node.destroy_node()

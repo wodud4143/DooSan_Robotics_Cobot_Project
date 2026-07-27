@@ -84,6 +84,12 @@ DI_LABELS = {
 # 대시보드가 int 하나를 기대하므로 대표값만 넣는다.
 DI_TRIGGER = {"SELECT_BEAN": 13, "SELECT_GRIND": 13}
 
+# 가상 버튼: 물리 DI 대신 이 토픽(std_msgs/UInt8, 값 = DI 번호)으로도 누른다.
+#   ros2 topic pub --once /coffee_process/button_press std_msgs/msg/UInt8 "{data: 13}"
+# 여기 두는 이유: buttons.py(로봇측)와 dashboard.py(모니터측)가 공유하는데
+# dashboard는 dsr_msgs2를 import하면 안 되므로 SDK-free 모듈에 둬야 한다.
+BUTTON_PRESS_TOPIC = "/coffee_process/button_press"
+
 
 def step_progress(step):
     """공정 전체 진행률 [%] — 스텝 순서에서 자동 계산 (매직넘버 없음)."""
@@ -93,12 +99,15 @@ def step_progress(step):
 def is_expected_transition(prev_step, step):
     """상태머신 검증: 정의된 순서대로 왔는가.
 
-    허용: 첫 보고 / 같은 스텝 재보고 / 바로 다음 스텝 / RESET_STEPS 복귀.
-    그 외는 건너뛴 것이므로 모니터가 경고를 남긴다.
+    허용: 첫 보고 / 같은 스텝 재보고 / 바로 다음 스텝 / RESET_STEPS 복귀 /
+    뒤 스텝으로 되돌아감(단계 실패 후 재시도 — home()을 거쳐 앞 스텝부터 다시 감).
+    그 외(앞으로 건너뜀)만 경고 대상이다.
     """
     if prev_step is None or prev_step == step:
         return True
     if step in RESET_STEPS:
+        return True
+    if STEP_INDEX.get(step, -1) < STEP_INDEX.get(prev_step, -99):
         return True
     return STEP_INDEX.get(step, -1) == STEP_INDEX.get(prev_step, -99) + 1
 
@@ -201,6 +210,7 @@ def _demo():
     assert is_expected_transition("GRINDING", "GRINDING")
     assert is_expected_transition("DONE", "SELECT_BEAN")     # 사이클 반복
     assert is_expected_transition("BOTTLE_MOVE", "INIT")     # 중단 후 재초기화
+    assert is_expected_transition("GRINDING", "HOME")        # 단계 실패 후 재시도(뒤로 감)
     assert not is_expected_transition("SELECT_BEAN", "GRINDING")  # 스텝 건너뜀
 
     assert set(DI_TRIGGER) <= set(STEP_KEYS)

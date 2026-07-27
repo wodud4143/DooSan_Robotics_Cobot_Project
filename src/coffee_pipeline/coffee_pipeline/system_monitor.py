@@ -13,7 +13,8 @@
 #         ~/log (String, 이벤트 1줄씩)
 #   서비스 클라이언트(폴링/제어): system/get_robot_state, get_robot_mode,
 #         get_robot_speed_mode, set_robot_mode, set_robot_control,
-#         aux_control/get_current_posx, get_current_velx, motion/move_stop, motion/jog
+#         aux_control/get_current_posx, get_current_velx, motion/move_stop, motion/jog,
+#         io/set_ctrl_box_digital_output (그리퍼 개폐 테스트 — DO 1/2 프리셋)
 # 의존: rclpy, dsr_msgs2, sensor_msgs, std_msgs, rcl_interfaces
 # -------------------------------------------------------------
 # 아키텍처: dashboard.py(Qt)는 다른 프로세스다. 서로의 존재를 몰라도 되게
@@ -63,8 +64,10 @@ from dsr_msgs2.srv import (
     GetCurrentVelx,
     MoveStop,
     Jog,
+    SetCtrlBoxDigitalOutput,
 )
 
+from coffee_pipeline import gripper as grip
 from coffee_pipeline import process_state as ps
 from coffee_pipeline.snapshot import Snapshot
 
@@ -93,6 +96,17 @@ ROBOT_STATE_NAMES = {
     8: "RECOVERY", 9: "SAFE_STOP2", 10: "SAFE_OFF2", 15: "NOT_READY",
 }
 ROBOT_MODE_NAMES = {0: "MANUAL", 1: "AUTO", 2: "MEASURE"}
+
+# 그리퍼 테스트용 DO 프리셋. 조합의 의미(폭·힘)는 gripper.py가 단일 진실 소스다.
+# 여기서 재정의하지 말 것 — 컴퓨트박스 프리셋을 바꾸면 gripper.py만 고친다.
+GRIPPER_PRESETS = {
+    "close": grip.DO_CLOSE,
+    "open_jar": grip.DO_OPEN_JAR,
+    "open_wide": grip.DO_OPEN_WIDE,
+    "open_cup": grip.DO_OPEN_CUP,
+}
+GRIPPER_DO_PINS = (1, 2)     # RG2 프리셋 선택에 쓰는 컨트롤박스 DO 번호
+DO_ON, DO_OFF = 1, 0         # SetCtrlBoxDigitalOutput.value (DSR_ROBOT2 ON/OFF와 동일)
 ERROR_LEVEL_NAMES = {1: "INFO", 2: "WARN", 3: "ERROR"}
 ERROR_GROUP_SAFETY = 5       # RobotError.group: SAFETY_CONTROLLER
 STATES_SAFETY_STOP = (5, 9)  # SAFE_STOP, SAFE_STOP2 -> 충돌/안전정지 의심
@@ -238,6 +252,8 @@ class SystemMonitor(Node):
             "velx": self.create_client(GetCurrentVelx, f"{ns}/aux_control/get_current_velx"),
             "stop": self.create_client(MoveStop, f"{ns}/motion/move_stop"),
             "jog": self.create_client(Jog, f"{ns}/motion/jog"),
+            "do": self.create_client(
+                SetCtrlBoxDigitalOutput, f"{ns}/io/set_ctrl_box_digital_output"),
         }
 
         self.create_timer(1.0 / self._poll_hz, self._poll)
@@ -311,6 +327,7 @@ class SystemMonitor(Node):
             "set_mode": lambda: self.set_mode(payload.get("mode", "")),
             "jog": lambda: self.jog(payload.get("axis", 0), payload.get("speed", 0.0)),
             "jog_stop": lambda: self.jog_stop(payload.get("axis", 0)),
+            "gripper": lambda: self.gripper(payload.get("preset", "")),
         }
         action = actions.get(cmd)
         if action is None:
@@ -474,6 +491,24 @@ class SystemMonitor(Node):
     def jog_stop(self, axis):
         self.jog(axis, 0.0)
 
+    def gripper(self, preset):
+        """RG2 개폐 테스트. DO 1/2 조합으로 컴퓨트박스 프리셋을 고른다.
+
+        모션이 아니라 접점 출력이라 orchestrator와 컨트롤러 모드를 두고 싸우진
+        않지만, orchestrator가 도는 중에 여기서 열면 물체를 떨어뜨린다.
+        그래서 게이트(제어 활성화) 뒤에 둔다 — 공정 정지 상태에서만 쓸 것.
+        """
+        if not self._guard("gripper"):
+            return
+        combo = GRIPPER_PRESETS.get(preset)
+        if combo is None:
+            self._log("WARN", f"unknown gripper preset: {preset}")
+            return
+        self._log("INFO", f"gripper {preset}: DO{GRIPPER_DO_PINS}={combo}")
+        for pin, bit in zip(GRIPPER_DO_PINS, combo):
+            self._call("do", SetCtrlBoxDigitalOutput.Request(
+                index=pin, value=DO_ON if bit else DO_OFF), lambda r: None)
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -516,6 +551,13 @@ def _demo():
     assert evaluate_safety(2, 1, ERROR_GROUP_SAFETY)[2] is True
 
     assert abs(norm3([3.0, 4.0, 0.0, 9.0]) - 5.0) < 1e-9
+
+    # 그리퍼 프리셋: gripper.py의 DO 조합을 그대로 쓰는지 (재정의 방지)
+    assert set(GRIPPER_PRESETS.values()) == {
+        grip.DO_CLOSE, grip.DO_OPEN_JAR, grip.DO_OPEN_WIDE, grip.DO_OPEN_CUP}
+    assert all(len(c) == len(GRIPPER_DO_PINS) and set(c) <= {0, 1}
+               for c in GRIPPER_PRESETS.values())
+
     json.dumps(asdict(Snapshot()))           # GUI로 나가는 JSON 직렬화 확인
     print("system_monitor self-check OK")
 

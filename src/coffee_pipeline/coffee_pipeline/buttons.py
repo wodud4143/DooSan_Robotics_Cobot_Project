@@ -8,6 +8,11 @@
 # 해제 상태를 0으로 가정하지 않고 "안정된 현재값"을 기준으로 잡기 때문에
 # Active-High/Active-Low 배선 둘 다 처리된다 (원본 커피 노드에서 검증된 로직).
 #
+# 가상 버튼: /coffee_process/button_press (std_msgs/UInt8, 값 = DI 번호)로
+#   물리 버튼과 똑같은 효과를 낸다. 컨트롤박스에 손이 안 닿을 때 쓴다.
+#     ros2 topic pub --once /coffee_process/button_press std_msgs/msg/UInt8 "{data: 13}"
+#   대시보드 "5. IO" 패널의 누르기 버튼도 이 토픽을 그대로 쏜다.
+#
 # 블로킹 함수다(wait_for_button). 절차형 플로우 안에서만 쓰고, 콜백 안에서
 # 부르지 말 것.
 # =============================================================
@@ -16,8 +21,16 @@ import time
 
 import rclpy
 from dsr_msgs2.msg import RobotState
+from std_msgs.msg import UInt8
+
+from coffee_pipeline.process_state import BUTTON_PRESS_TOPIC
 
 PHYSICAL_BUTTONS = (13, 14, 15, 16)
+
+# 예외 처리 대기 중에는 같은 DI 13~16을 다른 의미로 재사용한다
+# (그 시점엔 원두/굵기 선택 대기가 아니므로 충돌하지 않는다).
+RETRY_BUTTON = 13
+ABORT_BUTTON = 16
 
 BEAN_BY_BUTTON = {
     13: {"id": "ethiopia", "name": "에티오피아 예가체프"},
@@ -58,9 +71,12 @@ class PhysicalButtonInput:
         self._robot_state_buttons = {}
         self._robot_state_stamp = 0.0
         self._source = "uninitialized"
+        self._virtual_press = None
 
         for topic in ROBOT_STATE_TOPIC_CANDIDATES:
             self._register_topic(topic)
+
+        node.create_subscription(UInt8, BUTTON_PRESS_TOPIC, self._on_virtual, 10)
 
     def _register_topic(self, topic):
         if not topic or topic in self._subscriptions:
@@ -99,6 +115,21 @@ class PhysicalButtonInput:
             self._source = new_source
             self._node.get_logger().info(
                 f"물리 버튼 입력 소스 전환: {self._source}, raw={values}")
+
+    def _on_virtual(self, msg):
+        number = int(msg.data)
+        if number not in PHYSICAL_BUTTONS:
+            self._node.get_logger().warning(
+                f"가상 버튼 무시: DI {number} (허용 {PHYSICAL_BUTTONS})")
+            return
+        # 래치 1개만 둔다 — 대기 중이 아닐 때 눌러도 다음 대기에서 소비된다.
+        self._virtual_press = number
+        self._node.get_logger().info(f"가상 버튼 DI {number} 수신")
+
+    def take_virtual_press(self):
+        """래치된 가상 버튼을 꺼내고 비운다. 없으면 None."""
+        number, self._virtual_press = self._virtual_press, None
+        return number
 
     def _is_fresh(self):
         return (bool(self._robot_state_buttons)
@@ -155,12 +186,17 @@ class PhysicalButtonInput:
         """
         baseline = self._stable_baseline()
         self._node.get_logger().info(
-            f"DI 13~16 버튼 입력 대기: source={self._source}, baseline={baseline}")
+            f"DI 13~16 버튼 입력 대기: source={self._source}, baseline={baseline}, "
+            f"가상 버튼={BUTTON_PRESS_TOPIC}")
 
         while rclpy.ok():
             if on_poll is not None:
                 on_poll()
-            current = self.read()
+            current = self.read()          # spin_once 포함 -> 가상 버튼 콜백도 여기서 들어온다
+            virtual = self.take_virtual_press()
+            if virtual is not None:
+                self._node.get_logger().info(f"가상 버튼 DI {virtual} 채택 (해제 대기 없음)")
+                return virtual
             changed = [i for i in PHYSICAL_BUTTONS if current[i] != baseline[i]]
             if changed:
                 index = changed[0]
@@ -174,3 +210,38 @@ class PhysicalButtonInput:
                         time.sleep(POLL_SEC)
             time.sleep(POLL_SEC)
         raise KeyboardInterrupt
+
+
+# --- self-check: 가상 버튼 래치만 검증 (ROS/로봇 불필요) -------------------
+# 실행: python3 -m coffee_pipeline.buttons --selftest
+
+def _demo():
+    class _StubLogger:
+        def info(self, _text): pass
+        warning = info
+
+    class _StubNode:
+        def get_logger(self): return _StubLogger()
+        def create_subscription(self, *_a, **_k): return None
+
+    buttons = PhysicalButtonInput(_StubNode(), lambda _i: 0)
+    assert buttons.take_virtual_press() is None
+
+    buttons._on_virtual(UInt8(data=14))
+    assert buttons.take_virtual_press() == 14
+    assert buttons.take_virtual_press() is None      # 1회 소비 후 비어야 한다
+
+    buttons._on_virtual(UInt8(data=99))              # 범위 밖은 래치되지 않는다
+    assert buttons.take_virtual_press() is None
+
+    buttons._on_virtual(UInt8(data=13))
+    buttons._on_virtual(UInt8(data=16))              # 마지막 것만 남는다(큐 아님)
+    assert buttons.take_virtual_press() == 16
+    print("buttons self-check OK")
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
+        _demo()

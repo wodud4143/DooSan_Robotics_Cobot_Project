@@ -1,7 +1,11 @@
 # =============================================================
 # probe_grip.py — X-직진 접촉 탐지 + 측면 파지 (컵 집기)
 # -------------------------------------------------------------
-# 실행(단독 튜닝용): ros2 run coffee_pipeline probe_grip --ros-args -p arm:=true
+# ⚠ 2026-07-27: 커피 공정(3단계)에서 **분리**했다. orchestrator는 이 모듈을
+#   부르지 않는다. 공정 상태(/coffee_process/state)에도 CUP_* 스텝이 없다.
+#   다시 합칠 때: process_state.STEPS에 CUP_* 추가 -> say()를 report.set으로
+#   되돌리고 -> orchestrator에서 run_once(ctx) 호출.
+# 실행(단독): ros2 run coffee_pipeline probe_grip --ros-args -p arm:=true
 # 통합 호출: run_once(ProbeGripContext(robot=..., gripper=..., ...)) -> dict
 # 좌표계: DR_BASE, 포즈 6D = [x, y, z(mm), A, B, C(deg)]
 # -------------------------------------------------------------
@@ -15,7 +19,7 @@
 #     (robot.py 헤더 참고) — 원본 probe 코드는 "이미 원하는 TCP였다"라서
 #     그 경로를 안 밟았을 가능성이 크다. README §통합 결정 2번.
 #  3. 파지 판정 로직 -> gripper.verify_grip() 공유 (커피 쪽과 같은 판정 기준).
-#  4. 진행 상태를 process_state로 보고(선택).
+#  4. 진행 상태는 로그로만 남긴다(공정 상태머신과 분리).
 #
 # 흐름: 안전 관절자세 → 그리퍼 닫기 → 감지 준비위치 → +X 직진 접촉 탐지 →
 #   X로 물체반경 후퇴 → 그리퍼 열기 → +Y standoff → -Y 진입(Z유지) →
@@ -54,7 +58,6 @@ class ProbeGripContext:
     gripper: object
     detection_ready_xyz: list
     grasp_orientation: list
-    report: object = None
     approach_joint: list = field(
         default_factory=lambda: [0.0, 0.0, 90.0, 90.0, -90.0, 0.0])
     speed_mm_s: float = 40.0
@@ -107,9 +110,12 @@ def run_once(ctx: ProbeGripContext) -> dict:
         "contact_pose": None, "grasp_pose": None, "final_pose": None,
     }
 
-    def say(step, message="", progress_in_step=None):
-        if ctx.report is not None:
-            ctx.report.set(step, message, progress_in_step)
+    def say(phase, message="", progress_in_step=None):
+        # 커피 공정(process_state)과 분리됨 — 여기 phase는 로그 태그일 뿐이고
+        # /coffee_process/state 스텝이 아니다. 나중에 공정에 다시 합칠 때
+        # STEPS에 CUP_* 를 추가하고 report로 되돌린다.
+        logger.info(f"[{phase}] {message}"
+                    + (f" ({progress_in_step:.0%})" if progress_in_step else ""))
 
     # -- 서비스 사전 discovery (DSR wrapper의 Fast DDS race 회피) --------------
     for service_type, service_name in (
