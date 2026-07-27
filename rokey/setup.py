@@ -10,9 +10,16 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/launch', ['launch/monitor.launch.py']),
+        ('share/' + package_name + '/launch', [
+            'launch/monitor.launch.py',
+            'launch/web_admin.launch.py',
+        ]),
     ],
-    install_requires=['setuptools'],
+    install_requires=[
+        'setuptools',
+        'fastapi>=0.95',
+        'uvicorn>=0.20',
+    ],
     zip_safe=True,
     maintainer='kimdooyong',
     maintainer_email='kimdooyong@todo.todo',
@@ -47,6 +54,7 @@ setup(
             'hand_drip_teach = rokey.hand_drip.teach_helper:main',
             'system_monitor = rokey.monitor_pjt.system_monitor:main',
             'dashboard = rokey.monitor_pjt.dashboard:main',
+            'web_ui = rokey.monitor_pjt.web_ui:main',
         ],
     },
 )

@@ -16,6 +16,11 @@
   <depend>rcl_interfaces</depend>
   <depend>python3-pyqt5</depend>
   <exec_depend>python3-matplotlib</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>onrobot_rg_msgs</exec_depend>
+  <exec_depend>python3-fastapi</exec_depend>
+  <exec_depend>python3-uvicorn</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
