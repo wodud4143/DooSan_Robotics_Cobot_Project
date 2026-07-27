@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the M0609 monitor backend and its browser-based administrator UI."""
+"""Launch the browser UI with its embedded M0609 monitor backend."""
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -16,18 +16,11 @@ def generate_launch_description():
         DeclareLaunchArgument("control_enabled", default_value="false"),
         Node(
             package="rokey",
-            executable="system_monitor",
-            name="system_monitor",
+            executable="web_ui",
             output="screen",
             parameters=[{
                 "robot_id": robot_id,
                 "control_enabled": control_enabled,
             }],
-        ),
-        Node(
-            package="rokey",
-            executable="web_ui",
-            name="coffee_webui_bridge",
-            output="screen",
         ),
     ])

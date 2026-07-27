@@ -14,10 +14,15 @@ from typing import Any, Optional
 import rclpy
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-from rclpy.executors import ExternalShutdownException
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
+
+try:
+    from .system_monitor import SystemMonitor
+except ImportError:  # Support direct execution from this source directory.
+    from system_monitor import SystemMonitor
 
 STATUS_TOPIC = "/coffee_system/status"
 ADMIN_STATUS_TOPIC = "/system_monitor/status"
@@ -118,34 +123,49 @@ class CoffeeWebBridge(Node):
 
 
 bridge: Optional[CoffeeWebBridge] = None
+monitor: Optional[SystemMonitor] = None
+executor: Optional[MultiThreadedExecutor] = None
 spin_thread: Optional[threading.Thread] = None
 
 
-def _spin_bridge(node: CoffeeWebBridge) -> None:
+def _spin_nodes(active_executor: MultiThreadedExecutor) -> None:
     try:
-        rclpy.spin(node)
+        active_executor.spin()
     except ExternalShutdownException:
         pass
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global bridge, spin_thread
+    global bridge, monitor, executor, spin_thread
     rclpy.init(args=None)
     bridge = CoffeeWebBridge()
-    spin_thread = threading.Thread(target=_spin_bridge, args=(bridge,), daemon=True)
+    monitor = SystemMonitor()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(bridge)
+    executor.add_node(monitor)
+    spin_thread = threading.Thread(
+        target=_spin_nodes, args=(executor,), daemon=True)
     spin_thread.start()
     try:
         yield
     finally:
         active_bridge = bridge
+        active_monitor = monitor
+        active_executor = executor
         bridge = None
-        if active_bridge is not None:
-            active_bridge.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        monitor = None
+        executor = None
+        if active_executor is not None:
+            active_executor.shutdown(timeout_sec=2.0)
         if spin_thread is not None:
             spin_thread.join(timeout=2.0)
+        if active_bridge is not None:
+            active_bridge.destroy_node()
+        if active_monitor is not None:
+            active_monitor.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 app = FastAPI(title="ROKEY Coffee System", lifespan=lifespan)

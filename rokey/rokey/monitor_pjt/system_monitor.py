@@ -71,8 +71,12 @@ try:
     from rokey.monitor_pjt import process_state as ps
     from rokey.monitor_pjt.snapshot import Snapshot
 except ImportError:  # 소스 파일 직접 실행 호환
-    from monitor_pjt import process_state as ps
-    from monitor_pjt.snapshot import Snapshot
+    try:
+        from monitor_pjt import process_state as ps
+        from monitor_pjt.snapshot import Snapshot
+    except ImportError:
+        import process_state as ps
+        from snapshot import Snapshot
 
 # --- 튜닝 상수 (매직넘버 금지: 전부 여기 또는 ROS 파라미터) -------------
 DEFAULT_ROBOT_ID = "dsr01"
