@@ -64,5 +64,33 @@ def test_waiting_tap_step_flags_waiting_external_force():
     assert result["force_delta_n"] == 1.2
 
 
+def test_make_monitor_degrades_without_robot_sdk(monkeypatch):
+    """dsr_msgs2 없는 PC에서도 웹UI는 떠야 한다 — 모니터만 포기하고 경고.
+
+    web_ui가 system_monitor를 '지연 import'하는 이유가 이것이다(README §1).
+    모듈 최상단 import로 되돌리면 이 테스트가 아니라 import 자체가 죽는다.
+    """
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _no_system_monitor(name, *args, **kwargs):
+        if name == "coffee_pipeline.system_monitor":
+            raise ImportError("No module named 'dsr_msgs2'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_system_monitor)
+
+    warnings = []
+
+    class _Log:
+        def warning(self, text):
+            warnings.append(text)
+
+    assert web_ui.make_monitor(_Log()) is None
+    assert len(warnings) == 1
+    assert "system_monitor" in warnings[0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:anyio"]))

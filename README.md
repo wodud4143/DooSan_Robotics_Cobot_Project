@@ -46,8 +46,15 @@ M0609 + OnRobot RG2 핸드드립 시스템의 **여러 모듈을 한 프로세�
 - 모니터·웹UI는 **구독 전용 + 게이트 걸린 제어**라 공존해도 안전하다. 단
   `control_enabled:=true`로 켜면 jog/이동/그리퍼 명령을 낼 수 있으니 실기 중에는
   끄고 쓰는 게 기본.
-- `dashboard`·`web_ui`는 `dsr_msgs2`를 import하지 않는다 → 로봇 SDK 없는 PC에서도
-  띄워 원격 모니터링 가능. 대시보드(Qt, 로컬)와 웹UI(브라우저, 원격 가능)는
+- `web_ui`는 **혼자서도 완결된다**: `web_admin.launch.py`로 띄우면 한 프로세스
+  안에서 `/coffee_webui_bridge`와 `/system_monitor`를 `MultiThreadedExecutor`로
+  같이 돌린다(브라우저만 있으면 되는 구성). `monitor.launch.py`와 동시에 띄우면
+  `/system_monitor`가 둘이 되므로 그때는 `embed_monitor:=false`.
+- `dashboard`·`web_ui` 모듈 자체는 `dsr_msgs2`를 import하지 않는다 → 로봇 SDK 없는
+  PC에서도 띄워 원격 모니터링 가능. (위 임베드는 **지연 import**라 SDK가 없으면
+  경고만 남기고 브리지만 뜬다 — 이 성질을 지키려면 `system_monitor` import를
+  `web_ui.make_monitor()` 안에 둔 채로 둘 것.)
+  대시보드(Qt, 로컬)와 웹UI(브라우저, 원격 가능)는
   **같은 system_monitor 토픽에 붙는 두 개의 독립된 클라이언트**다 — 하나가
   죽어도 다른 쪽은 멀쩡하고, 웹UI 관리자 화면 여러 개를 동시에 띄워도 된다.
 - 웹UI는 두 화면을 겸한다: **고객 화면**(`/`, 상태 표시 전용, 공정 진행을
@@ -79,7 +86,9 @@ ros2 launch m0609_rg2_bringup bringup.launch.py mode:=real host:=192.168.1.100 m
 ros2 launch coffee_pipeline monitor.launch.py
 
 # 1-1) 웹UI (선택) — 고객 화면 http://<로봇PC>:8000/, 관리자 http://127.0.0.1:8000/admin
-ros2 run coffee_pipeline web_ui
+#      웹UI만 쓸 때(Qt 대시보드 없이): 이 launch 하나면 모니터 백엔드까지 같이 뜬다.
+ros2 launch coffee_pipeline web_admin.launch.py
+ros2 launch coffee_pipeline web_admin.launch.py embed_monitor:=false   # 1)과 병행할 때
 
 # 2) 공정 — 사람 감독 하에, 저속으로
 ros2 run coffee_pipeline orchestrator --ros-args -p arm:=true
@@ -228,7 +237,7 @@ ros2 topic pub --once /coffee_process/button_press std_msgs/msg/UInt8 "{data: 13
 | `DRIP_TCP_NAME = "joint4"` | 원본 | 교시 | 컨트롤러에 이 TCP가 없으면 전환 실패 → 기본 TCP로 흔든다(경고 로그) |
 | `VELJ/ACCJ/VELX/ACCX` | 20/35/80·25/300·100 | 원본 | 실기 첫 실행은 더 낮춰서 |
 | 버튼 `DEBOUNCE_SEC` 0.05 / `BASELINE_STABLE_SEC` 0.2 | | 추정 | 채터링 있으면 늘린다 |
-| `select_timeout_sec` (orchestrator 파라미터) | 0.0 = 무한 대기 | 추정 | 원두/굵기 **선택 대기**만 이 초 동안 무입력이면 자동 진행. 무인 운영 시 `-p select_timeout_sec:=30.0`. 실패 후 재시도/중단 대기에는 적용 안 된다(사람 확인이 목적) |
+| `select_timeout_sec` (orchestrator 파라미터) | **10.0 s** (`orchestrator.SELECT_TIMEOUT_SEC`) | 추정 | 원두/굵기 **선택 대기**만 이 초 동안 무입력이면 `default_select_button`으로 자동 진행. 사람이 반드시 고르게 하려면 `-p select_timeout_sec:=0.0`(무한 대기). 실패 후 재시도/중단 대기에는 적용 안 된다(사람 확인이 목적) |
 | `default_select_button` (orchestrator 파라미터) | 14 | 추정 | 위 타임아웃 때 고를 DI. 14 = 콜롬비아 / 중간 굵게(5회전) |
 
 ### 5-4b. 핸드드립 (4단계, `hand_drip()`)

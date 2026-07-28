@@ -179,6 +179,11 @@ def test_selection_auto_advances_on_timeout():
     assert "자동 진행" in report.sets[0][1]      # 사람에게 예고는 하고 넘어간다
 
 
+def test_default_select_timeout_is_ten_seconds():
+    """무입력 자동 진행 기본값. 무한 대기로 되돌리려면 -p select_timeout_sec:=0.0."""
+    assert orch.SELECT_TIMEOUT_SEC == 10.0
+
+
 def test_selection_without_timeout_keeps_blocking_contract():
     """timeout_sec=0(기본)이면 예전처럼 timeout 없이 부른다."""
     node, report = _StubNode(), _StubReport()

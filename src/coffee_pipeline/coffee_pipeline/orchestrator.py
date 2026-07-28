@@ -35,8 +35,9 @@
 # 예외 중의 예외: GripSensorFault(파지 판정 신호 자체가 안 옴)는 재시도를
 # 제안하지 않고 즉시 중단한다. 잡았는지 모르는 채 다시 닫으러 가면 안 된다.
 #
-# 무입력 자동 진행 (2026-07-28): 원두/굵기 선택 대기만 -p select_timeout_sec:=N
-# 으로 N초 무입력 시 default_select_button(기본 DI14)을 고른 것으로 치고 진행한다.
+# 무입력 자동 진행 (2026-07-28): 원두/굵기 선택 대기가 SELECT_TIMEOUT_SEC(=10초)
+# 동안 무입력이면 default_select_button(기본 DI14)을 고른 것으로 치고 진행한다.
+# 끄려면 -p select_timeout_sec:=0.0 (무한 대기).
 # 재시도/중단 대기에는 타임아웃이 없다 — 그건 사람 확인이 목적이라 자동 진행하면
 # 아무도 없는 현장에서 로봇이 혼자 재시도하게 된다.
 #
@@ -60,13 +61,18 @@ from coffee_pipeline.robot import Robot, create_node
 
 NODE_NAME = "coffee_pipeline"
 
+# 원두/굵기 선택 대기에서 이만큼 무입력이면 default_select_button을 고른 것으로
+# 치고 진행한다. 0이면 무한 대기(사람이 반드시 눌러야 함).
+# 재시도/중단 대기에는 적용되지 않는다 — 파일 헤더 참고.
+SELECT_TIMEOUT_SEC = 10.0
+
 
 def declare_params(node):
     p = node.declare_parameter
     p("arm", False)                     # 실기 모션 장전 스위치
     p("gripper_channel", "digital_output")   # digital_output | service
     p("verify_grip", True)              # 파지 판정 on/off
-    p("select_timeout_sec", 0.0)        # 원두/굵기 선택 무입력 자동 진행 (0=무한 대기)
+    p("select_timeout_sec", SELECT_TIMEOUT_SEC)   # 선택 무입력 자동 진행 (0=무한 대기)
     p("default_select_button", DEFAULT_SELECT_BUTTON)   # 자동 진행 시 고를 DI
     return lambda name: node.get_parameter(name).value
 

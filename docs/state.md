@@ -1,5 +1,48 @@
 # 세션 상태
 
+## 2026-07-28 (2차) — 예외처리 3건 + 웹UI 실행 구조
+
+- **파지 실패 → 관리자 개입 후 버튼 재시도**: 이미 `orchestrator.run_stage()`에
+  있었다(2026-07-27 확정분). 새로 만든 것 없음. DI13=재시도(`steps.home()`부터),
+  DI16=중단.
+- **그리퍼 판정 신호 이상 → 재시도 없이 중단** (신규): 물체가 손가락 안쪽까지
+  들어가면 RG2의 grip digital 신호가 안 뜬다는 현장 보고 반영.
+  - `gripper.GripSensorFault` 신설. `Gripper.verdict()`(순수 함수로 분리)가
+    **grip 비트=0인데 effort≠0 또는 position이 빈손보다 물체 두께만큼 낮으면**
+    "안 잡힘"이 아니라 **"판정 불가"(None)**로 돌려준다. 상태 토픽이 하나도
+    없을 때도 None(예전엔 False였다 — 그건 "안 잡힘"으로 오인돼 재시도했다).
+  - `run_stage()`는 `GripSensorFault`만 따로 잡아 재시도 버튼을 제안하지 않고
+    즉시 정지·중단한다. 잡았는지 모르는 채 재시도하면 물건을 든 채 다시
+    닫으러 가기 때문.
+- **선택 대기 무입력 자동 진행** (신규): `buttons.wait_for_button(timeout_sec=,
+  default=)`. 기본 **10초**(`orchestrator.SELECT_TIMEOUT_SEC`), 기본 선택은
+  DI14. 끄려면 `-p select_timeout_sec:=0.0`(무한 대기).
+  **원두/굵기 선택 대기에만** 건다 — 재시도/중단 대기는 사람 확인이 목적이라
+  자동 진행하면 안 된다.
+- **web_ui 실행 구조를 monitor_sys 방식으로**: `web_admin.launch.py` 신설.
+  web_ui 한 프로세스에서 `/coffee_webui_bridge` + `/system_monitor`를
+  `MultiThreadedExecutor`로 같이 돌린다. `system_monitor` import는 **지연
+  import**(`web_ui.make_monitor()`) — SDK 없는 PC에서 웹UI가 뜨는 성질 유지.
+  `monitor.launch.py`와 병행하려면 `embed_monitor:=false`.
+  - HTML/JS는 **안 건드렸다**. 확인 결과 현재 UI가 `src/rokey/rokey/web_ui.py`
+    최신본과 1줄(그리퍼 preset) 빼고 동일했고, `src/monitor_sys` 쪽 UI는
+    5단계짜리 구버전이었다 — 그쪽으로 바꾸면 스파이럴/최종드립 화면이 사라진다.
+- 검증: `./scripts/verify.sh coffee_pipeline` → **VERIFY: PASS**.
+  추가로 `ros2 launch coffee_pipeline web_admin.launch.py` 실기동 확인:
+  노드 2개 기동 / `GET /` 200 / `/api/admin/state`가 모니터 스냅샷 반환,
+  `embed_monitor:=false`면 브리지만 기동. 로봇은 여전히 미연결(모션 미검증).
+
+> ⚠️ 이 세션 작업분 중 `web_ui.py` · `launch/web_admin.launch.py` ·
+> `test_web_ui_translate.py` · README 일부가 중간 커밋(`second_commit`) 때
+> 한 번 유실돼 재적용했다. 다음 커밋 전에 `git status`로 이 4개가 들어갔는지 확인할 것.
+
+### 다음 세션에서 먼저 할 것
+- `GripSensorFault` 판정 임계는 **추론**이다. 실기에서 스푼/손잡이/주전자를
+  각각 물려 `ros2 topic echo /onrobot/grip_detected /onrobot_joint_states`로
+  "안쪽까지 물렸을 때" 실제 비트·position을 찍어 `POS_MARGIN`을 재조정할 것.
+  정상 파지 실패가 중단으로 오분류되면 마진이 너무 좁은 것이다.
+- 선택 대기 10초가 현장에서 너무 짧은지 확인 — 손님이 메뉴를 보는 시간이다.
+
 ## 2026-07-28
 - **공정 5단계로 확정, 4~5단계 추가**: `src/rokey/rokey/coffee_system.py`(원본
   워크스페이스) 최신본을 반영. 2026-07-27의 "6단계 예약표"(컵 서빙 추측)는

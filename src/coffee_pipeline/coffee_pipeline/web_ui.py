@@ -1,13 +1,20 @@
 # =============================================================
 # web_ui.py — 브라우저 UI: 고객 브루잉 화면 + 로컬 관리자 화면 (FastAPI)
 # -------------------------------------------------------------
-# 실행: ros2 run coffee_pipeline web_ui   (또는: python3 -m coffee_pipeline.web_ui)
+# 실행: ros2 launch coffee_pipeline web_admin.launch.py   (모니터 백엔드까지 한 번에)
+#       ros2 run coffee_pipeline web_ui   (또는: python3 -m coffee_pipeline.web_ui)
 #       고객 화면: http://<로봇PC>:8000/       관리자: http://127.0.0.1:8000/admin
-# 노드: /coffee_webui_bridge — 로봇 모션 노드가 아니다. dsr_msgs2를 import하지
-#       않으므로(dashboard.py와 같은 원칙) 로봇 SDK 없는 PC에서도 뜬다.
+# 노드: /coffee_webui_bridge — 로봇 모션 노드가 아니다. 이 모듈 자체는 dsr_msgs2를
+#       import하지 않으므로(dashboard.py와 같은 원칙) 로봇 SDK 없는 PC에서도 뜬다.
 #   구독: /coffee_process/state(공정 상태 — process_state.py 규약),
 #         /system_monitor/status(Snapshot JSON), /system_monitor/log
 #   발행: /system_monitor/cmd(관리자 페이지 제어 명령 — system_monitor._on_cmd)
+#       + embed_monitor(기본 true)면 같은 프로세스에 /system_monitor 노드를 하나
+#         더 띄운다(MultiThreadedExecutor). 관리자 화면을 launch 하나로 쓰려는
+#         구조. system_monitor는 dsr_msgs2를 쓰므로 임베드는 '지연 import'다 —
+#         SDK 없는 PC에서는 경고만 남기고 브리지만 뜬다(위의 SDK-free 성질 유지).
+#         monitor.launch.py(system_monitor+dashboard)와 동시에 띄우면
+#         /system_monitor가 둘이 된다 -> 그럴 땐 -p embed_monitor:=false.
 # 의존: fastapi, uvicorn (pip — rosdep 키가 없어 apt로 못 깐다. README 참고),
 #       rclpy, std_msgs, coffee_pipeline.process_state
 # -------------------------------------------------------------
@@ -38,6 +45,7 @@ from typing import Any, Optional
 import rclpy
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -126,6 +134,9 @@ def translate_process_state(payload: dict[str, Any]) -> dict[str, Any]:
 class CoffeeWebBridge(Node):
     def __init__(self) -> None:
         super().__init__("coffee_webui_bridge")
+        # false면 /system_monitor를 임베드하지 않는다 (monitor.launch.py와 동시
+        # 기동해 /system_monitor가 둘이 되는 걸 피할 때). 파일 헤더 참고.
+        self.declare_parameter("embed_monitor", True)
         admin_qos = QoSProfile(depth=10)
         admin_qos.reliability = ReliabilityPolicy.RELIABLE
         admin_qos.durability = DurabilityPolicy.VOLATILE
@@ -187,25 +198,63 @@ class CoffeeWebBridge(Node):
 
 
 bridge: Optional[CoffeeWebBridge] = None
+monitor: Optional[Node] = None
+executor: Optional[MultiThreadedExecutor] = None
 spin_thread: Optional[threading.Thread] = None
+
+
+def make_monitor(log) -> Optional[Node]:
+    """/system_monitor를 이 프로세스에 임베드. dsr_msgs2가 없으면 None.
+
+    지연 import인 이유: 이 모듈의 나머지는 로봇 SDK 없이도 떠야 한다(파일 헤더).
+    모듈 최상단에서 import하면 SDK 없는 PC에서 웹UI 자체가 죽는다.
+    """
+    try:
+        from coffee_pipeline.system_monitor import SystemMonitor
+    except ImportError as error:
+        log.warning(
+            f"system_monitor 임베드 실패({error}) — 브리지만 띄운다. "
+            "관리자 화면 값은 별도 `ros2 run coffee_pipeline system_monitor` 필요.")
+        return None
+    return SystemMonitor()
+
+
+def _spin(active_executor: MultiThreadedExecutor) -> None:
+    try:
+        active_executor.spin()
+    except ExternalShutdownException:
+        pass
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global bridge, spin_thread
+    global bridge, monitor, executor, spin_thread
     rclpy.init(args=None)
     bridge = CoffeeWebBridge()
-    spin_thread = threading.Thread(target=rclpy.spin, args=(bridge,), daemon=True)
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(bridge)
+
+    if bool(bridge.get_parameter("embed_monitor").value):
+        monitor = make_monitor(bridge.get_logger())
+        if monitor is not None:
+            executor.add_node(monitor)
+
+    spin_thread = threading.Thread(target=_spin, args=(executor,), daemon=True)
     spin_thread.start()
     try:
         yield
     finally:
-        if bridge is not None:
-            bridge.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        active_bridge, active_monitor, active_executor = bridge, monitor, executor
+        bridge = monitor = executor = None
+        if active_executor is not None:
+            active_executor.shutdown(timeout_sec=2.0)
         if spin_thread is not None:
             spin_thread.join(timeout=2.0)
+        for node in (active_bridge, active_monitor):
+            if node is not None:
+                node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 app = FastAPI(title="ROKEY Coffee System", lifespan=lifespan)
