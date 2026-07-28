@@ -1008,10 +1008,10 @@ h1{
 </head>
 <body>
 <div class="shell">
-<header class="top"><div><div class="brand">ROKEY BREW LAB</div><div class="sub">M0609 Physical Button Coffee System</div></div><div class="top-actions"><div id="conn" class="conn">ROS 연결 대기</div><button id="test-page" class="test-btn" type="button">단계 테스트</button><button id="admin" class="admin-btn" type="button">관리자 모드</button></div></header>
+<header class="top"><div><div class="brand">Spiral Bucks</div><div class="sub">M0609 Physical Button Coffee System</div></div><div class="top-actions"><div id="conn" class="conn">ROS 연결 대기</div><button id="test-page" class="test-btn" type="button">단계 테스트</button><button id="admin" class="admin-btn" type="button">관리자 모드</button></div></header>
 <div class="layout">
 <main class="panel main">
-<section id="s1" class="screen active"><div class="eyebrow">STEP 01 · PHYSICAL SELECTION</div><h1>물리 버튼으로<br>원두를 선택해 주세요.</h1><p class="lead">DI 물리 버튼은 전체 공정을 시작하고, 상단의 단계 테스트 페이지에서는 원하는 공정을 직접 실행합니다.</p><div class="notice">DI 13~16 중 하나를 누르세요. 선택할 때까지 시간 제한 없이 기다립니다.</div><div class="beans">
+<section id="s1" class="screen active"><div class="eyebrow">STEP 01 · PHYSICAL SELECTION</div><h1>버튼으로<br>원두를 선택해 주세요.</h1><p class="lead">DI 버튼은 전체 공정을 시작하고, 상단의 단계 테스트 페이지에서는 원하는 공정을 직접 실행합니다.</p><div class="notice">DI 13~16 중 하나를 누르세요. 선택할 때까지 시간 제한 없이 기다립니다.</div><div class="beans">
 <article class="bean" data-button="13"><span class="di">DI 13</span><div class="bean-name">에티오피아 예가체프</div><div class="bean-note">재스민 · 레몬 · 밝은 산미</div></article>
 <article class="bean" data-button="14"><span class="di">DI 14</span><div class="bean-name">콜롬비아 수프리모</div><div class="bean-note">카라멜 · 견과 · 균형감</div></article>
 <article class="bean" data-button="15"><span class="di">DI 15</span><div class="bean-name">브라질 산토스</div><div class="bean-note">초콜릿 · 아몬드 · 낮은 산미</div></article>

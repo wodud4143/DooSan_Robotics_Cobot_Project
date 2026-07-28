@@ -89,15 +89,40 @@ class communication(OnRobotCommunicationBase):
 
     def getStatus(self):
         """ Sends a request to read and returns the gripper status. """
-        
-        response = [0] * 18
+
+        if not self.client.connected and not self.client.connect():
+            raise ConnectionError("OnRobot Modbus TCP reconnect failed")
+
         # Getting status from the device (address 258 ~ 275)
         with self.lock:
-            response = self.client.read_holding_registers(
-                address=258, count=18, slave=self.changer_addr).registers
+            try:
+                result = self.client.read_holding_registers(
+                    address=258, count=18, slave=self.changer_addr)
+            except Exception:
+                self.client.close()
+                raise
+
+            if result is None or result.isError():
+                self.client.close()
+                raise ConnectionError(
+                    f"OnRobot Modbus status read failed: {result!r}"
+                )
+            response = getattr(result, "registers", None)
+            if response is None or len(response) < 18:
+                self.client.close()
+                raise ConnectionError(
+                    "OnRobot Modbus status response is incomplete: "
+                    f"{response!r}"
+                )
         # Output the result
 
         return {
+            # Keep the raw Modbus words for the ROS status message.  In
+            # particular register 268 (gSTA) contains all RG2 safety bits.
+            'gfof_raw': response[0],
+            'ggwd_raw': response[9],
+            'gsta': response[10],
+            'gwdf_raw': response[17],
             'offset': ((float)(response[0]))/10,
             'depth' : ((float)(response[5]))/10,
             'relative_depth' : ((float)(response[6]))/10,

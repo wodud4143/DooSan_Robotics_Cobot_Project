@@ -24,9 +24,10 @@ from rclpy.action import GoalResponse, CancelResponse
 from std_srvs.srv import Trigger
 from control_msgs.action import GripperCommand
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
 from onrobot_rg_msgs.srv import GripperPose
 
-from onrobot_rg_msgs.msg import OnRobotRGOutput
+from onrobot_rg_msgs.msg import OnRobotRGInput, OnRobotRGOutput
 from onrobot_rg_msgs.srv import SetCommand
 
 class OnRobotRGNode(Node):
@@ -53,6 +54,8 @@ class OnRobotRGNode(Node):
         self.time = Time()
         self.command = OnRobotRGOutput()
         self.command.rgfr = self.max_force
+        self._last_status_error = ""
+        self._last_status_error_log_time = 0.0
         
         self.logger = rclpy.logging.get_logger("OnRobotRGServer")
         
@@ -85,7 +88,17 @@ class OnRobotRGNode(Node):
             case 'isaac':
                 self.initIsaacSim()
                 
-        self.command.rgwd = (int)(min(self.max_width, self.gripper.getStatus()['width']))
+        try:
+            initial_status = self.gripper.getStatus()
+            self.command.rgwd = int(
+                min(self.max_width, initial_status['width'])
+            )
+        except Exception as error:
+            # Keep the node alive when the gripper is disconnected at startup.
+            # The periodic status reader will retry and resume publication after
+            # the Modbus connection returns.
+            self.command.rgwd = int(self.max_width)
+            self._report_status_error(error)
         
 
     def __del__(self):
@@ -168,6 +181,13 @@ class OnRobotRGNode(Node):
         self.mimic_ratios = [1, -1, 1, -1, -1, 1]
         
         self.joint_states_pub = self.create_publisher(JointState, '/joint_states', 3, callback_group=self.reentrant)
+        self.grip_detected_pub = self.create_publisher(Bool, '/onrobot/grip_detected', 3, callback_group=self.reentrant)
+        self.status_pub = self.create_publisher(
+            OnRobotRGInput,
+            'OnRobotRGInput',
+            10,
+            callback_group=self.reentrant,
+        )
         
     def initModbusTCP(self):
         try:
@@ -209,8 +229,52 @@ class OnRobotRGNode(Node):
         res.message = ""
         return res
     
+    def _report_status_error(self, error):
+        now = self.get_clock().now().nanoseconds / 1.0e9
+        error_text = f"{type(error).__name__}: {error}"
+        if (
+            error_text != self._last_status_error
+            or now - self._last_status_error_log_time >= 2.0
+        ):
+            self.get_logger().error(
+                "RG2 status read failed; healthy status publication is "
+                f"paused: {error_text}"
+            )
+            self._last_status_error_log_time = now
+        self._last_status_error = error_text
+
     def getStatus(self):
-        self.status = self.gripper.getStatus()
+        try:
+            self.status = self.gripper.getStatus()
+        except Exception as error:
+            # Do not replay the last healthy sample.  Consumers detect the
+            # missing heartbeat as a signal loss, while this timer keeps
+            # retrying so a cable reconnection can recover automatically.
+            self._report_status_error(error)
+            return
+
+        if self._last_status_error:
+            self.get_logger().info("RG2 status communication recovered")
+            self._last_status_error = ""
+
+        status_msg = OnRobotRGInput()
+        status_msg.gfof = int(
+            self.status.get('gfof_raw', round(self.status['offset'] * 10.0))
+        ) & 0xFFFF
+        status_msg.ggwd = int(
+            self.status.get(
+                'ggwd_raw',
+                round(self.status['relative_width'] * 10.0),
+            )
+        ) & 0xFFFF
+        status_msg.gsta = int(
+            self.status.get('gsta', self.status['busy'])
+        ) & 0xFF
+        status_msg.gwdf = int(
+            self.status.get('gwdf_raw', round(self.status['width'] * 10.0))
+        ) & 0xFFFF
+        self.status_pub.publish(status_msg)
+
         msg = JointState()
         msg.header.stamp = self.time.to_msg()
         msg.name = self.joint_names
@@ -218,6 +282,11 @@ class OnRobotRGNode(Node):
         msg.position = [joint_angle * ratio for ratio in self.mimic_ratios]
         msg.effort = ([((float)(self.command.rgfr))/10 for _ in self.mimic_ratios]) if self.status['busy'] else ([0.0 for _ in self.mimic_ratios])
         self.joint_states_pub.publish(msg)
+        # gSTA(holding register 268)는 self.status['busy']에 원시 비트값으로
+        # 보관된다. README 계약에 따라 bit 1을 실제 물체 파지 신호로 노출한다.
+        grip_msg = Bool()
+        grip_msg.data = bool((int(status_msg.gsta) >> 1) & 0x1)
+        self.grip_detected_pub.publish(grip_msg)
         
     """
         Convert gripper width to joint value

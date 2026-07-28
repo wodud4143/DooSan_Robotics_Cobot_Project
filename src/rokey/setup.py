@@ -24,9 +24,20 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'simple_move = rokey.move:main',
             'F_3_drl_sun_gear = rokey.F_3_drl_sun_gear:main',
             'plate_monitor = rokey.plate_monitor:main',
+            'plate_monitor_v2 = rokey.plate_monitor_v2:main',
+            'plate_balance_single_fixed = rokey.plate_balance_single_fixed:main',
+            'ball_balancer_gui = rokey.ball_balancer_gui:main',
+            'ball_balance_node = rokey.ball_balance_node:main',
+            'plate_outline = rokey.plate_outline:main',
+            'web_ui = rokey.web_ui:main',
+            'coffee_system = rokey.coffee_system:main',
+            'coffee_system_single_tilt_v2 = rokey.coffee_system_single_tilt_v2:main',
+            'button = rokey.button:main',
+            'test_grinder = rokey.test_grinder:main',
+            'outline = rokey.outline:main',
+
         ],
     },
 )

@@ -32,10 +32,23 @@
         - joint_6
 
       # rt_data topic argument
-      use_rt_topic_pub: false
-      rt_timer_ms: 10                      # ms
+      # Robot RT output is configured at 1 ms in dsr_hardware2.  Publishing
+      # every selected field at 1 kHz can overrun a non-real-time ROS 2
+      # executor, so expose the latest sample at 5 ms (target 200 Hz).
+      use_rt_topic_pub: true
+      rt_timer_ms: 5                       # ms, target 200 Hz (best effort)
       rt_topic_keys:                       # Field names available for RT publishing (see extract_field() in dsr_controller2.cpp)
         - actual_joint_position
+        - actual_joint_velocity
+        - actual_tcp_position
+        - actual_tcp_velocity
+        - singularity
+        - robot_state
+        - jacobian_matrix
+        - actual_joint_torque
+        - external_joint_torque
+        - external_tcp_force
+        - gravity_torque
 
   dsr_position_controller:
     ros__parameters:
