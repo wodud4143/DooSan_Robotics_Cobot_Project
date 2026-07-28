@@ -32,6 +32,10 @@ PHYSICAL_BUTTONS = (13, 14, 15, 16)
 RETRY_BUTTON = 13
 ABORT_BUTTON = 16
 
+# 선택 대기에서 무입력 타임아웃이 나면 이 버튼을 누른 것으로 친다.
+# 14 = 원두 "콜롬비아 수프리모" / 굵기 "중간 굵게(5회전)" — 양쪽 표의 중간값.
+DEFAULT_SELECT_BUTTON = 14
+
 BEAN_BY_BUTTON = {
     13: {"id": "ethiopia", "name": "에티오피아 예가체프"},
     14: {"id": "colombia", "name": "콜롬비아 수프리모"},
@@ -178,20 +182,30 @@ class PhysicalButtonInput:
             time.sleep(POLL_SEC)
         raise KeyboardInterrupt
 
-    def wait_for_button(self, on_poll=None):
+    def wait_for_button(self, on_poll=None, timeout_sec=None, default=None):
         """버튼 1개가 눌렸다 떨어질 때까지 블로킹. 눌린 DI 번호를 반환.
 
         on_poll: 대기 중 주기적으로 부를 콜백(진행 상태 재발행 등). 예외를
         던지면 그대로 전파된다 — 취소를 이걸로 구현해도 된다.
+        timeout_sec: 무입력이 이만큼 지나면 default를 반환해 공정을 자동 진행한다.
+        None/0이면 기존대로 무한 대기 — 실패 후 재시도/중단 대기처럼 사람이
+        반드시 확인해야 하는 자리에서는 타임아웃을 주지 말 것.
+        한 번 눌린 뒤 '해제 대기' 루프에는 타임아웃을 걸지 않는다(누른 손을 뗄
+        때까지는 기다려야 중복 입력이 안 생긴다).
         """
         baseline = self._stable_baseline()
+        deadline = time.monotonic() + timeout_sec if timeout_sec else None
         self._node.get_logger().info(
             f"DI 13~16 버튼 입력 대기: source={self._source}, baseline={baseline}, "
-            f"가상 버튼={BUTTON_PRESS_TOPIC}")
+            f"가상 버튼={BUTTON_PRESS_TOPIC}, timeout={timeout_sec}")
 
         while rclpy.ok():
             if on_poll is not None:
                 on_poll()
+            if deadline is not None and time.monotonic() >= deadline:
+                self._node.get_logger().warning(
+                    f"{timeout_sec}s 동안 버튼 입력 없음 — 기본값 DI {default}로 자동 진행")
+                return default
             current = self.read()          # spin_once 포함 -> 가상 버튼 콜백도 여기서 들어온다
             virtual = self.take_virtual_press()
             if virtual is not None:

@@ -34,6 +34,7 @@ class _StubNode:
 class _StubRobot:
     def __init__(self):
         self.stop_calls = 0
+        self.motion_defaults_calls = 0
 
     class dsr:
         @staticmethod
@@ -42,6 +43,11 @@ class _StubRobot:
 
     def stop(self):
         self.stop_calls += 1
+
+    def apply_motion_defaults(self):
+        # FINAL_POUR가 실패하면 재시도 전에 항상 기본 속도로 되돌린다
+        # (orchestrator.run_stage 참고) — 매 재시도마다 호출되는지 검증.
+        self.motion_defaults_calls += 1
 
 
 class _StubSteps:
@@ -95,6 +101,7 @@ def test_retry_button_recovers_after_grip_failure():
     assert calls["n"] == 3
     assert steps.home_calls == 2          # 재시도마다 home()부터
     assert robot.stop_calls == 2          # 실패마다 안전 정지
+    assert robot.motion_defaults_calls == 2   # home() 전에 항상 기본 속도로
     assert len(report.errors) == 2
     assert f"DI{RETRY_BUTTON}=재시도" in report.errors[0]
     assert f"DI{ABORT_BUTTON}=중단" in report.errors[0]
@@ -113,6 +120,7 @@ def test_abort_button_raises_original_exception():
     assert calls["n"] == 1
     assert steps.home_calls == 0          # 중단이므로 재시도 안 함
     assert robot.stop_calls == 1
+    assert robot.motion_defaults_calls == 0   # 재시도 안 하므로 속도 복원도 없음
 
 
 def test_keyboard_interrupt_skips_retry_prompt():

@@ -16,6 +16,9 @@
   <depend>dsr_common2</depend>
   <depend>onrobot_rg_msgs</depend>
   <depend>python3-pyqt5</depend>
+  <depend>python3-numpy</depend>
+  <!-- web_ui.py (FastAPI): fastapi/uvicorn은 rosdep 키가 없어 apt로 못 깐다.
+       pip install fastapi uvicorn 으로 별도 설치 (README §빌드·실행). -->
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

@@ -18,11 +18,16 @@ setup(
     zip_safe=True,
     maintainer='kimkh',
     maintainer_email='sbzmf1@o.cnu.ac.kr',
-    description='M0609 + RG2 커피 공정 통합 (커피 시퀀스 + 컵 접촉파지 + 시스템 모니터)',
+    description='M0609 + RG2 커피 공정 통합 (커피 시퀀스 + 컵 접촉파지 + 시스템 모니터 + 웹UI)',
     license='MIT',
     extras_require={
         'test': [
             'pytest',
+        ],
+        # web_ui.py 전용 — rosdep 키가 없어 package.xml이 아니라 여기 적는다.
+        'web_ui': [
+            'fastapi',
+            'uvicorn',
         ],
     },
     entry_points={
@@ -31,6 +36,7 @@ setup(
             'probe_grip = coffee_pipeline.probe_grip:main',
             'system_monitor = coffee_pipeline.system_monitor:main',
             'dashboard = coffee_pipeline.dashboard:main',
+            'web_ui = coffee_pipeline.web_ui:main',
         ],
     },
 )

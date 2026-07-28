@@ -47,6 +47,16 @@ class GripFailed(RuntimeError):
     """파지 판정 실패. 놓친 채 이동하면 낙하하므로 플로우가 반드시 잡을 것."""
 
 
+class GripSensorFault(RuntimeError):
+    """파지 '판정 자체'가 불가능. 잡았는지 모르는 상태 -> 재시도 금지, 사람 점검.
+
+    실측 문제: 물체가 그리퍼 손가락 안쪽(뿌리)까지 들어가면 RG2의 grip 디지털
+    신호가 뜨지 않는다. 그래도 물려는 있으므로 position/effort에는 접촉이 남는다.
+    이 모순(비트=0인데 접촉 흔적 있음)을 GripFailed와 같이 취급해 재시도하면
+    실제로는 물건을 든 채 다시 닫으러 가게 되므로 반드시 구분해서 멈춘다.
+    """
+
+
 class Gripper:
     """RG2 개폐 + 파지 판정. channel로 명령 경로를 고른다."""
 
@@ -118,8 +128,20 @@ class Gripper:
 
     # ---------- 판정 ----------
 
+    def _contact_hint(self, latest):
+        """grip 비트 말고 '뭔가 물려 있다'는 물리적 흔적이 있으면 그 사유를 반환."""
+        if latest["eff"] is not None and latest["eff"] != 0.0:
+            return f"effort={latest['eff']:.2f}"
+        if (latest["pos"] is not None
+                and latest["pos"] < (self.pos_closed_empty - self.pos_margin)):
+            return (f"position={latest['pos']:.4f} < empty-margin="
+                    f"{self.pos_closed_empty - self.pos_margin:.4f}")
+        return ""
+
     def verify_grip(self, timeout_sec=None):
-        """close() 직후 파지 여부. 반환 (held: bool, reason: str).
+        """close() 직후 파지 여부. 반환 (held, reason).
+
+        held: True=파지 / False=놓침 / None=판정 불가(센서 이상, 재시도 금지).
 
         ponytail: 호출할 때마다 구독을 만들고 지운다. 이 파이프라인은 블로킹
         절차형이라 상시 콜백이 돌지 않기 때문. 나중에 executor로 상시 spin
@@ -147,15 +169,29 @@ class Gripper:
             self.node.destroy_subscription(sub_bit)
             self.node.destroy_subscription(sub_js)
 
+        return self.verdict(latest)
+
+    def verdict(self, latest):
+        """수집한 {grip, eff, pos} -> (held, reason). 순수 함수라 단위 테스트 대상.
+
+        held: True=파지 / False=놓침 / None=판정 불가(센서 이상, 재시도 금지).
+        """
         if latest["grip"] is not None:
-            return bool(latest["grip"]), f"hardware grip bit={latest['grip']}"
+            if latest["grip"]:
+                return True, f"hardware grip bit={latest['grip']}"
+            # 비트=0인데 접촉 흔적이 남아 있으면 "안 잡힘"이 아니라 "판정 불가"다
+            # (GripSensorFault 설명 참고 — 손가락 안쪽까지 물리면 비트가 안 뜬다).
+            hint = self._contact_hint(latest)
+            if hint:
+                return None, f"grip bit=0 인데 접촉 흔적 있음 ({hint}) — 판정 신호 불일치"
+            return False, "hardware grip bit=0"
         if latest["eff"] is not None:
             return latest["eff"] != 0.0, f"effort={latest['eff']:.2f} (nonzero=grip)"
         if latest["pos"] is not None:
             held = latest["pos"] < (self.pos_closed_empty - self.pos_margin)
             return held, (f"position={latest['pos']:.4f} vs empty="
                           f"{self.pos_closed_empty:.4f} (margin {self.pos_margin})")
-        return False, "그리퍼 상태 토픽 없음 (onrobot_rg_control 미기동?)"
+        return None, "그리퍼 상태 토픽 없음 (onrobot_rg_control 미기동?)"
 
     def close_and_verify(self, what="object", settle_s=None):
         """닫고 정착을 기다린 뒤 판정. (held, reason).
@@ -173,7 +209,9 @@ class Gripper:
         # calls.")를 던진다 — 첫 파지는 성공(INFO), 다음 파지는 실패(WARN)인
         # 순간 공정이 통째로 죽었던 실측 버그다. 분기마다 줄을 따로 준다.
         message = f"grip verify [{what}]: held={held} ({reason})"
-        if held:
+        if held is None:
+            self.log.error(message)
+        elif held:
             self.log.info(message)
         else:
             self.log.warning(message)

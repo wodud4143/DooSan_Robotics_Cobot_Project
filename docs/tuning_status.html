@@ -1,0 +1,493 @@
+<meta charset="utf-8">
+<title>coffee_pipeline 통합 현황 — 튜닝 확신도 지도</title>
+<style>
+  html, body { margin: 0; background: #f9f9f7; }
+  @media (prefers-color-scheme: dark) {
+    html:where(:not([data-theme="light"])), html:where(:not([data-theme="light"])) body { background: #0d0d0d; }
+  }
+  html[data-theme="dark"], html[data-theme="dark"] body { background: #0d0d0d; }
+
+  .viz-root {
+    color-scheme: light;
+    --surface-1: #fcfcfb;
+    --plane: #f9f9f7;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --muted: #898781;
+    --grid: #e1e0d9;
+    --axis: #c3c2b7;
+    --border: rgba(11, 11, 11, .10);
+    /* 확신도 = 서열 척도(ordinal). blue 단일 hue, 표면에서 멀수록 "덜 확인된 값".
+       validate_palette.js --ordinal --mode light -> 전 항목 PASS */
+    --tier-measured: #86b6ef;   /* 실측   */
+    --tier-taught:   #5598e7;   /* 교시   */
+    --tier-guess:    #2a78d6;   /* 추정   */
+    --tier-unknown:  #1c5cab;   /* 미검증 */
+    /* status 팔레트(고정) — 개별 칩에만, 인접 비교에 쓰지 않는다 */
+    --status-warning: #fab219;
+    --status-serious: #ec835a;
+    --status-critical: #d03b3b;
+    --status-good: #0ca30c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --surface-1: #1a1a19;
+      --plane: #0d0d0d;
+      --text-primary: #fff;
+      --text-secondary: #c3c2b7;
+      --muted: #898781;
+      --grid: #2c2c2a;
+      --axis: #383835;
+      --border: rgba(255, 255, 255, .10);
+      --tier-measured: #184f95;
+      --tier-taught: #256abf;
+      --tier-guess: #3987e5;
+      --tier-unknown: #6da7ec;
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --surface-1: #1a1a19;
+    --plane: #0d0d0d;
+    --text-primary: #fff;
+    --text-secondary: #c3c2b7;
+    --muted: #898781;
+    --grid: #2c2c2a;
+    --axis: #383835;
+    --border: rgba(255, 255, 255, .10);
+    --tier-measured: #184f95;
+    --tier-taught: #256abf;
+    --tier-guess: #3987e5;
+    --tier-unknown: #6da7ec;
+  }
+
+  .viz-root {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--plane);
+    color: var(--text-primary);
+    padding: 32px 20px 64px;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--text-secondary); font-size: 13px; margin: 0 0 28px; }
+  .card {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 22px;
+    margin-bottom: 20px;
+  }
+  h2 { font-size: 15px; margin: 0 0 2px; font-weight: 600; }
+  .cap { color: var(--text-secondary); font-size: 12.5px; margin: 0 0 18px; }
+
+  /* --- hero + stat tiles --- */
+  .top { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+  .hero { flex: 1 1 260px; }
+  .hero .label { color: var(--text-secondary); font-size: 13px; }
+  .hero .value { font-size: 60px; font-weight: 600; letter-spacing: -.02em; line-height: 1.05; }
+  .hero .note { color: var(--text-secondary); font-size: 12.5px; max-width: 30ch; }
+  .tiles { flex: 2 1 480px; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 14px; }
+  .tile { border-left: 2px solid var(--axis); padding-left: 12px; }
+  .tile .label { color: var(--text-secondary); font-size: 12.5px; }
+  .tile .value { font-size: 26px; font-weight: 600; }
+  .tile .note { color: var(--muted); font-size: 12px; }
+
+  /* --- legend --- */
+  .legend { display: flex; flex-wrap: wrap; gap: 18px; margin: 0 0 16px; font-size: 12.5px; color: var(--text-secondary); }
+  .legend span.key { display: inline-flex; align-items: center; gap: 7px; }
+  .swatch { width: 14px; height: 14px; border-radius: 2px; display: inline-block; }
+
+  /* --- stacked bar chart --- */
+  .chart { position: relative; }
+  .row { display: grid; grid-template-columns: 108px 1fr 58px; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .row .name { font-size: 13px; color: var(--text-secondary); text-align: right; }
+  .track { position: relative; height: 22px; }
+  .grid-lines { position: absolute; inset: 0; pointer-events: none; }
+  .grid-lines i { position: absolute; top: -4px; bottom: -4px; width: 1px; background: var(--grid); }
+  .bar { position: absolute; inset: 0; display: flex; }
+  .seg {
+    height: 100%; border: 0; padding: 0; margin-right: 2px;   /* 2px 표면 갭 */
+    background: var(--seg); cursor: default;
+  }
+  .seg:last-child { margin-right: 0; border-radius: 0 4px 4px 0; }  /* 4px 데이터끝 */
+  .seg:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
+  .row .total { font-size: 12.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  .axis-row { display: grid; grid-template-columns: 108px 1fr 58px; gap: 12px; margin-top: 2px; }
+  .ticks { position: relative; height: 16px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .ticks i { position: absolute; transform: translateX(-50%); }
+
+  #tip {
+    position: fixed; z-index: 20; pointer-events: none; opacity: 0;
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 12.5px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .16); transition: opacity .1s;
+    max-width: 260px;
+  }
+  #tip .v { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+  #tip .s { color: var(--text-secondary); display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+  #tip .k { width: 12px; height: 2px; border-radius: 1px; display: inline-block; }
+
+  /* --- flow --- */
+  .stage { margin-bottom: 14px; }
+  .stage h3 { font-size: 12.5px; color: var(--text-secondary); margin: 0 0 6px; font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chip {
+    font-size: 12px; padding: 5px 10px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--text-primary); background: var(--plane);
+    font-variant-numeric: tabular-nums;
+  }
+  .chip.wait { border-style: dashed; color: var(--text-secondary); }
+  .arrow { color: var(--muted); font-size: 12px; }
+  .flow-note { font-size: 12.5px; color: var(--text-secondary); margin-top: 12px; }
+
+  /* --- risk list --- */
+  .risk { display: flex; gap: 10px; padding: 9px 0; border-top: 1px solid var(--grid); font-size: 13px; }
+  .risk:first-of-type { border-top: 0; }
+  .risk .mark { flex: 0 0 auto; font-size: 12px; width: 96px; white-space: nowrap; color: var(--text-secondary); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+  /* --- table --- */
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; min-width: 720px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  td:first-child, td:nth-child(4) { white-space: nowrap; }
+  th { color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
+  td.num, td code { font-variant-numeric: tabular-nums; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+  .tier { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  tbody tr:hover { background: var(--plane); }
+  .foot { color: var(--muted); font-size: 12px; margin-top: 22px; }
+</style>
+
+<div class="viz-root">
+<div class="wrap">
+
+  <h1>coffee_pipeline 통합 현황 — 튜닝 확신도 지도</h1>
+  <p class="sub">M0609 + RG2 커피 공정 통합 ws · 2026-07-27 기준 · 출처: <code>README.md</code> §5·§7, 코드 상수 실측</p>
+
+  <section class="card">
+    <div class="top">
+      <div class="hero">
+        <div class="label">실기 로그로 검증된 튜닝값</div>
+        <div class="value">8%</div>
+        <div class="note">36개 튜닝 항목 중 3개. 나머지 33개는 교시값이거나 근거 있는 추정값이라 실기에서 다시 맞춰야 한다.</div>
+      </div>
+      <div class="tiles">
+        <div class="tile">
+          <div class="label">공정 스텝</div>
+          <div class="value">11</div>
+          <div class="note">3단계 · 상태머신 확정</div>
+        </div>
+        <div class="tile">
+          <div class="label">실기 사이클 완주</div>
+          <div class="value">0</div>
+          <div class="note">아직 로봇에서 미실행</div>
+        </div>
+        <div class="tile">
+          <div class="label">로봇 없는 테스트</div>
+          <div class="value">8 / 8</div>
+          <div class="note">verify.sh 게이트 PASS</div>
+        </div>
+        <div class="tile">
+          <div class="label">미검증 리스크</div>
+          <div class="value">7</div>
+          <div class="note">실기 전 확인 항목</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>영역별 튜닝 항목 확신도</h2>
+    <p class="cap">가로 = 항목 수. 색이 진할수록 “확인이 덜 된 값”이다. 접촉 탐지 10개는 전부 실측 근거가 없다.</p>
+    <div class="legend" id="legend"></div>
+    <div class="chart" id="chart"></div>
+  </section>
+
+  <section class="card">
+    <h2>공정 플로우 (process_state.STEPS — 단일 진실 소스)</h2>
+    <p class="cap">점선 = 사람 입력 대기(블로킹). 컵 접촉 탐지 <code>probe_grip</code>은 이 공정에서 분리돼 단독 실행된다.</p>
+
+    <div class="stage">
+      <h3>진입</h3>
+      <div class="chips">
+        <span class="chip">1 INIT</span><span class="arrow">→</span>
+        <span class="chip">2 HOME</span>
+      </div>
+    </div>
+    <div class="stage">
+      <h3>1단계 · 원두</h3>
+      <div class="chips">
+        <span class="chip wait">3 SELECT_BEAN · DI 13~16</span><span class="arrow">→</span>
+        <span class="chip">4 BEAN_DROP</span>
+      </div>
+    </div>
+    <div class="stage">
+      <h3>2단계 · 그라인딩</h3>
+      <div class="chips">
+        <span class="chip wait">5 SELECT_GRIND · DI 13~16</span><span class="arrow">→</span>
+        <span class="chip">6 GRINDING</span>
+      </div>
+    </div>
+    <div class="stage">
+      <h3>3단계 · 운반</h3>
+      <div class="chips">
+        <span class="chip">7 BOTTLE_PICK</span><span class="arrow">→</span>
+        <span class="chip">8 BOTTLE_MOVE</span><span class="arrow">→</span>
+        <span class="chip wait">9 WAIT_TAP · 외력 4 N</span><span class="arrow">→</span>
+        <span class="chip">10 BOTTLE_RETURN</span>
+      </div>
+    </div>
+    <div class="stage">
+      <h3>종료</h3>
+      <div class="chips"><span class="chip">11 DONE</span></div>
+    </div>
+    <p class="flow-note">
+      단계 실패 시 <code>run_stage()</code>가 정지 → 사람에게 알림 → <strong>DI13 재시도</strong>(HOME부터 다시) /
+      <strong>DI16 중단</strong>. 자동 복구는 하지 않는다 — 로봇은 실패 시점에 뭘 들고 있었는지 모른다.
+      4~6단계(핸드드립 · 컵 탐지 · 서빙)는 <code>DONE</code> 앞에 붙일 예정.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>실기 전 확인해야 할 7건</h2>
+    <p class="cap">README §7. 등급은 “틀렸을 때의 결과”로 매겼다 — 색만이 아니라 기호와 라벨이 등급을 나른다.</p>
+    <div id="risks"></div>
+  </section>
+
+  <section class="card">
+    <h2>튜닝 항목 전체 (36건)</h2>
+    <p class="cap">위 차트와 같은 데이터. 값은 여기서 직접 읽을 수 있다.</p>
+    <div class="scroll"><table id="tbl">
+      <thead><tr><th>영역</th><th>항목</th><th>현재 값</th><th>확신도</th><th>다시 잡아야 할 때</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <p class="foot">
+    색 검증: <code>validate_palette.js --ordinal</code> — light/dark 각각 단조 명도 · ΔL ≥ 0.06 · 표면 대비 2.06:1 / 2.15:1 · 단일 hue 3° 전부 PASS.
+    (4단계 status 팔레트는 warning↔serious 정상시력 ΔE 13.6으로 하드 FAIL이라 인접 세그먼트에 쓰지 않았다.)
+  </p>
+</div>
+</div>
+
+<div id="tip" role="status" aria-live="polite"></div>
+
+<script>
+const TIERS = [
+  { key: "measured", label: "실측", css: "--tier-measured", desc: "실기 로그로 확인" },
+  { key: "taught",   label: "교시", css: "--tier-taught",   desc: "티치펜던트·원본 값" },
+  { key: "guess",    label: "추정", css: "--tier-guess",    desc: "근거 있는 기본값, 현장 재확인 필요" },
+  { key: "unknown",  label: "미검증", css: "--tier-unknown", desc: "확인된 적 없음" },
+];
+
+const ROWS = [
+  ["좌표·자세", "교시 포즈 세트 (SPOON·GRINDER·HANDLE·BOTTLE·DRIP·HOME)", "System.drvar 원본", "taught", "그라인더·병·스푼 거치대를 옮겼을 때 재교시"],
+  ["좌표·자세", "GRIND_ARC_VIA/END · 사용자 좌표계 101", "원본", "taught", "좌표계 101이 컨트롤러에 없으면 movec 실패"],
+  ["좌표·자세", "detection_ready_xyz", "[300, -600, 110]", "guess", "컵 놓는 위치가 바뀔 때마다 (Z=110은 컵 몸통 중앙)"],
+  ["좌표·자세", "grasp_orientation", "[-90, 90, 90]", "guess", "그리퍼가 컵에 비스듬히 닿을 때"],
+  ["좌표·자세", "place_pose / place_via_pose", "probe 기본값", "guess", "컵 파지를 공정에 재통합할 때 재확정"],
+
+  ["접촉 탐지", "contact_force_n", "8.5 N", "guess", "오탐(공중 정지)이면 ↑, 컵을 밀고 지나가면 ↓ · [3,30]"],
+  ["접촉 탐지", "contact_force_dir", "-1.0", "guess", "부호가 반대로 나오면 +1.0 (추론값)"],
+  ["접촉 탐지", "stiffness", "[200, 3000, 3000, 200, 200, 200]", "guess", "컵이 밀리면 X를 더 낮춘다"],
+  ["접촉 탐지", "settle_time_s", "0.6 s", "guess", "컴플라이언스 진입 직후 과도응답 무시 구간"],
+  ["접촉 탐지", "probe_x_depth_mm", "200 mm", "guess", "컵 위치 불확실성보다 크게"],
+  ["접촉 탐지", "object_radius_mm", "45 mm", "guess", "종이컵 반경으로 재측정"],
+  ["접촉 탐지", "grasp_y_standoff_mm / grasp_y_offset_mm", "100 / 15 mm", "guess", "컵을 쓰러뜨리면 offset부터"],
+  ["접촉 탐지", "grasp_z_above_center_mm", "0 mm", "guess", "파지 높이 보정"],
+  ["접촉 탐지", "speed_mm_s / acc_mm_s2", "40 / 40", "guess", "빠르면 정지 거리만큼 더 눌린다"],
+  ["접촉 탐지", "Tool payload 프리셋", "Tool Weight_gripper", "taught", "비어 있으면 외력 추정이 편향 → 탐지 전체가 부정확"],
+
+  ["파지 판정", "POS_CLOSED_EMPTY", "0.7587 rad", "measured", "힘 프리셋을 바꾸면 빈손 닫기로 재측정"],
+  ["파지 판정", "POS_MARGIN", "0.02 rad", "measured", "빈손-물체 갭 ≈0.045 rad의 절반"],
+  ["파지 판정", "DO 프리셋 폭/힘", "5 · 35 · 70 · 104 mm, 40 N", "measured", "컴퓨트박스 저장값 — 종이컵엔 40 N 과함(≈3 N 프리셋)"],
+  ["파지 판정", "GRIP_SETTLE_S", "1.5 s", "guess", "짧으면 판정이 흔들린다"],
+  ["파지 판정", "VERIFY_TIMEOUT_S", "3.0 s", "guess", "grip 비트 없으면 effort→position 폴백"],
+  ["파지 판정", "스푼·손잡이 grip 비트 신뢰도", "판정 켜짐", "unknown", "오탐 나면 _grip(..., verify=False)"],
+
+  ["커피 공정", "FORCE_TRIGGER_N", "4.0 N", "guess", "병 두드림 판정 (원본 주석은 10 N)"],
+  ["커피 공정", "FORCE_SETTLE / BASELINE / CONFIRM", "0.6 s / 20 / 2", "guess", "오탐 잦으면 confirm 늘리기"],
+  ["커피 공정", "분쇄 회전수 (버튼 13~16)", "3 · 5 · 7 · 10 회전", "guess", "실제 굵기와의 대응은 관능 확인"],
+  ["커피 공정", "GRIND_STIFFNESS", "[1500, 1500, 2500, 150, 150, 200]", "taught", "손잡이가 튀면 낮춘다"],
+  ["커피 공정", "GRIND_PROGRESS_POLL_SEC", "0.10 s", "guess", "낮추면 서비스 호출이 모션에 부하"],
+  ["커피 공정", "GRIND_START_TIMEOUT_SEC", "2.0 s", "guess", "BUSY 미관측 시 측정 포기 → mwait(0)"],
+  ["커피 공정", "DRIP_PERIODIC_*", "amp 2° · period 0.3 · 5회", "guess", "추출 흔들기 강도/횟수"],
+  ["커피 공정", "DRIP_TCP_NAME", "joint4", "taught", "컨트롤러에 없으면 기본 TCP로 흔든다(경고)"],
+  ["커피 공정", "VELJ / ACCJ / VELX / ACCX", "20 / 35 / 80·25 / 300·100", "taught", "실기 첫 실행은 더 낮춰서"],
+  ["커피 공정", "버튼 DEBOUNCE / BASELINE_STABLE", "0.05 / 0.2 s", "guess", "채터링 있으면 늘린다"],
+
+  ["모니터", "STALE_SEC / DISCONNECTED_SEC", "0.5 / 2.0 s", "guess", "링크 등급 경계"],
+  ["모니터", "PUBLISH_HZ / POLL_HZ", "10 / 5 Hz", "guess", "폴링이 모션 중 부하면 낮춘다"],
+  ["모니터", "MAX_JOG_SPEED_PCT", "20 %", "guess", "GUI jog 하드 리밋"],
+  ["모니터", "control_enabled", "false", "guess", "실기 자동운전 중에는 false 유지"],
+  ["모니터", "evaluate_safety() 충돌 판정", "SAFE_STOP + SAFETY 그룹", "unknown", "실기 충돌 시 실제 에러 코드 확인해 좁힐 것"],
+];
+
+const RISKS = [
+  ["critical", "확인 필수", "통합본으로 실기 1 사이클 완주 — 아직 로봇에서 돌려본 적이 없다. 빌드와 로봇 없는 테스트만 통과한 상태."],
+  ["serious", "높음", "분쇄 원호 진행 방향 판정 — GRIND_READY_J 직후 TCP가 경유점과 정반대(Δ≈±180°)면 부호가 뒤집혀 진행률이 0%에 붙박인다(모션 자체는 정상)."],
+  ["serious", "높음", "probe_grip이 커피 시퀀스 뒤에 이어질 때 시작 자세(approach_joint) 안전성 — 분쇄 종료 자세에서 바로 가도 되는지."],
+  ["serious", "높음", "컵 파지 후 place_pose가 드리퍼와 간섭하지 않는지."],
+  ["warning", "주의", "get_current_posx(ref=101) 10 Hz 폴링이 컴플라이언스 원호 모션에 부하가 되는지 (서비스 호출이 블로킹)."],
+  ["warning", "주의", "스푼·손잡이·병에 대한 grip 비트 신뢰도."],
+  ["warning", "주의", "onrobot_rg_control이 DO 명령과 동시에 떠 있을 때 Modbus 읽기 간섭이 없는지."],
+];
+
+const STATUS = {
+  critical: { css: "--status-critical", glyph: "■" },
+  serious: { css: "--status-serious", glyph: "◆" },
+  warning: { css: "--status-warning", glyph: "▲" },
+};
+
+const AREAS = ["좌표·자세", "접촉 탐지", "파지 판정", "커피 공정", "모니터"];
+const MAX = 10;                       // 축 상한 = 가장 항목이 많은 영역
+const tip = document.getElementById("tip");
+
+/* --- legend --- */
+const legend = document.getElementById("legend");
+for (const t of TIERS) {
+  const key = document.createElement("span");
+  key.className = "key";
+  const sw = document.createElement("span");
+  sw.className = "swatch";
+  sw.style.background = `var(${t.css})`;
+  const txt = document.createElement("span");
+  txt.textContent = `${t.label} — ${t.desc}`;
+  key.append(sw, txt);
+  legend.append(key);
+}
+
+/* --- stacked bars --- */
+const chart = document.getElementById("chart");
+for (const area of AREAS) {
+  const items = ROWS.filter((r) => r[0] === area);
+  const row = document.createElement("div");
+  row.className = "row";
+
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = area;
+
+  const track = document.createElement("div");
+  track.className = "track";
+  const grid = document.createElement("div");
+  grid.className = "grid-lines";
+  for (const g of [0, 5, 10]) {
+    const line = document.createElement("i");
+    line.style.left = `${(g / MAX) * 100}%`;
+    grid.append(line);
+  }
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  for (const t of TIERS) {
+    const n = items.filter((r) => r[3] === t.key).length;
+    if (!n) continue;
+    const seg = document.createElement("button");
+    seg.type = "button";
+    seg.className = "seg";
+    seg.style.setProperty("--seg", `var(${t.css})`);
+    seg.style.width = `${(n / MAX) * 100}%`;
+    seg.setAttribute("aria-label", `${area} · ${t.label} ${n}개`);
+    const show = (event) => {
+      tip.textContent = "";
+      const v = document.createElement("div");
+      v.className = "v";
+      v.textContent = `${n}개 · ${t.label}`;
+      const s = document.createElement("div");
+      s.className = "s";
+      const k = document.createElement("span");
+      k.className = "k";
+      k.style.background = `var(${t.css})`;
+      const label = document.createElement("span");
+      label.textContent = `${area} — ${t.desc}`;
+      s.append(k, label);
+      tip.append(v, s);
+      const box = seg.getBoundingClientRect();
+      const x = event.clientX ?? box.left + box.width / 2;
+      tip.style.left = `${Math.min(x + 12, window.innerWidth - 280)}px`;
+      tip.style.top = `${box.top - 8}px`;
+      tip.style.opacity = "1";
+    };
+    seg.addEventListener("pointermove", show);
+    seg.addEventListener("focus", show);
+    const hide = () => { tip.style.opacity = "0"; };
+    seg.addEventListener("pointerleave", hide);
+    seg.addEventListener("blur", hide);
+    bar.append(seg);
+  }
+  track.append(grid, bar);
+
+  const total = document.createElement("div");
+  total.className = "total";
+  total.textContent = `${items.length}개`;
+
+  row.append(name, track, total);
+  chart.append(row);
+}
+const axis = document.createElement("div");
+axis.className = "axis-row";
+axis.innerHTML = "<div></div><div class='ticks'></div><div></div>";
+chart.append(axis);
+const ticks = axis.querySelector(".ticks");
+for (const g of [0, 5, 10]) {
+  const t = document.createElement("i");
+  t.style.left = `${(g / MAX) * 100}%`;
+  t.textContent = String(g);
+  ticks.append(t);
+}
+
+/* --- risks --- */
+const risks = document.getElementById("risks");
+for (const [level, label, text] of RISKS) {
+  const row = document.createElement("div");
+  row.className = "risk";
+  const mark = document.createElement("div");
+  mark.className = "mark";
+  const dot = document.createElement("span");
+  dot.className = "dot";
+  dot.style.background = `var(${STATUS[level].css})`;
+  const glyph = document.createElement("span");
+  glyph.textContent = STATUS[level].glyph;
+  glyph.style.color = "var(--text-secondary)";
+  const name = document.createElement("span");
+  name.textContent = label;
+  mark.append(dot, glyph, name);
+  const body = document.createElement("div");
+  body.textContent = text;
+  row.append(mark, body);
+  risks.append(row);
+}
+
+/* --- table --- */
+const tbody = document.querySelector("#tbl tbody");
+for (const [area, item, value, tierKey, when] of ROWS) {
+  const tier = TIERS.find((t) => t.key === tierKey);
+  const tr = document.createElement("tr");
+  const cells = [area, item, value, null, when];
+  cells.forEach((c, i) => {
+    const td = document.createElement("td");
+    if (i === 3) {
+      const chip = document.createElement("span");
+      chip.className = "tier";
+      const sw = document.createElement("span");
+      sw.className = "swatch";
+      sw.style.background = `var(${tier.css})`;
+      const label = document.createElement("span");
+      label.textContent = tier.label;
+      chip.append(sw, label);
+      td.append(chip);
+    } else if (i === 2) {
+      const code = document.createElement("code");
+      code.textContent = c;
+      td.append(code);
+    } else {
+      td.textContent = c;
+    }
+    tr.append(td);
+  });
+  tbody.append(tr);
+}
+</script>

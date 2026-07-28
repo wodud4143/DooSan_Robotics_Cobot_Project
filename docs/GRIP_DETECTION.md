@@ -59,6 +59,10 @@ def spoon_cup_grip_open():set_digital_output(1, OFF);set_digital_output(2, OFF)
 
 협업자가 다시 할 필요는 없고, **환경에 반영됐는지 확인만** 하면 된다.
 
+> 2026-07-28 보강: 이 장의 내용을 실제 `git diff`로 검증하고, 토픽 remap·
+> pymodbus 버전 불일치·복원 절차까지 합쳐 [`ONROBOT_RG2_SETUP.md`](ONROBOT_RG2_SETUP.md)에
+> 정리했다. 드라이버를 새로 세팅하거나 `cobot_rg2`를 다시 클론했다면 그 문서를 볼 것.
+
 ### 2-1. pymodbus 버전 핀
 드라이버가 `slave=` 인자를 쓰므로 pymodbus 3.6.9 필요(최신 3.14는 `device_id=`로 바뀜).
 ```bash
@@ -190,6 +194,9 @@ def verify_grip(node, timeout_sec=2.0):
 - [ ] (권장) pymodbus 3.6.9 버전 핀을 패키지 메타에 고정
 - [ ] 스푼/그라인더 손잡이처럼 얇거나 큰 물체에서 grip 비트가 제대로 서는지 실측
       (오탐 시 `CoffeeSteps._grip(..., verify=False)`)
+- [ ] 주전자/필터홀더/물컵(2026-07-28 4~5단계 추가분)도 마찬가지로 grip 비트
+      신뢰도 미확인 — `CoffeeSteps.hand_drip()`/`final_pour()`가 `self._grip()`을
+      그대로 씀
 
 
     def grip_close() -> None: # width= 5mm, Force = 40N# 

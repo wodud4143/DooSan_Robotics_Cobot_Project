@@ -12,9 +12,10 @@
 - ROS 2 Humble / Ubuntu 22.04 / Python 3.10
 - 워크스페이스: `~/cobot1_ws/coffee_pipeline_ws` (독립 ws — 다른 곳으로 옮겨도 됨)
 - 패키지: `src/coffee_pipeline` 하나
-  - 모션: `orchestrator.py`(플로우) · `coffee_steps.py` · `probe_grip.py` · `robot.py` · `gripper.py` · `buttons.py`
-  - 모니터: `system_monitor.py` · `dashboard.py` · `snapshot.py` · `process_state.py`
-- 외부 의존: `dsr_msgs2`, `dsr_common2`(doosan-robot2), `onrobot_rg_msgs`/`onrobot_rg_control`
+  - 모션: `orchestrator.py`(플로우) · `coffee_steps.py`(5단계) · `pose_math.py` · `probe_grip.py`(별개) · `robot.py` · `gripper.py` · `buttons.py`
+  - 모니터·UI: `system_monitor.py` · `dashboard.py` · `web_ui.py`(FastAPI) · `snapshot.py` · `process_state.py`
+- 외부 의존: `dsr_msgs2`, `dsr_common2`(doosan-robot2), `onrobot_rg_msgs`/`onrobot_rg_control`,
+  `python3-numpy`(4~5단계 경로 계산), `fastapi`/`uvicorn`(pip, web_ui.py 전용)
 - 하드웨어: Doosan M0609 (네임스페이스 `dsr01`), OnRobot RG2
 - RMW: `rmw_fastrtps_cpp` / `ROS_DOMAIN_ID`는 상위 ws `.envrc` 참조
 

@@ -125,5 +125,48 @@ def test_service_failure_falls_back_to_mwait(monkeypatch):
     assert warnings and "측정 실패" in warnings[0]
 
 
+def test_check_motion_exception_does_not_kill_grind(monkeypatch):
+    """실측(coffee_system_v3 대비): 서비스 future 실패 시 check_motion()은
+    -1이 아니라 UnboundLocalError를 던진다(DSR_ROBOT2.py 3826행, except에서
+    ret을 못 채운 채 return). try 없이 부르면 그라인딩이 그 자리에서 죽는다."""
+    dsr = FakeDsr(_clockwise(360.0))
+
+    def boom():
+        raise RuntimeError("service call failed")
+
+    dsr.check_motion = boom
+    steps, _, warnings = _make_steps(dsr, monkeypatch)
+
+    steps._grind_arc(1)          # 예외가 새면 여기서 테스트가 실패한다
+
+    assert dsr.mwait_calls == 1
+    assert warnings and "check_motion" in warnings[0]
+
+
+def test_posx_read_failure_keeps_last_progress_and_finishes(monkeypatch):
+    """실측(coffee_system_v3 대비): get_current_posx()는 서비스 실패 시
+    (None,None)이 아니라 언패킹 불가능한 bare 0을 반환한다(DSR_ROBOT2.py 974행).
+    모션은 계속 도는 중(check_motion으로 확인)이므로 이 샘플만 건너뛰고
+    끝까지 완주해야 한다 — break하면 실제로는 도는데 표시만 멈춰버린다."""
+    dsr = FakeDsr(_clockwise(2 * 360.0))
+    real_get = dsr.get_current_posx
+    calls = {"n": 0}
+
+    def flaky_get(ref=None):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            return 0
+        return real_get(ref=ref)
+
+    dsr.get_current_posx = flaky_get
+    steps, reported, warnings = _make_steps(dsr, monkeypatch)
+
+    steps._grind_arc(2)
+
+    assert warnings and "각도 측정 실패" in warnings[0]
+    last_msg, _ = reported[-1]
+    assert last_msg.startswith("2.0/2회전"), last_msg
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:anyio"]))

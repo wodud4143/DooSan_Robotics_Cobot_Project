@@ -14,6 +14,7 @@
 #   서비스 클라이언트(폴링/제어): system/get_robot_state, get_robot_mode,
 #         get_robot_speed_mode, set_robot_mode, set_robot_control,
 #         aux_control/get_current_posx, get_current_velx, motion/move_stop, motion/jog,
+#         motion/move_line, motion/move_joint (web_ui 관리자 화면의 1회성 상대이동),
 #         io/set_ctrl_box_digital_output (그리퍼 개폐 테스트 — DO 1/2 프리셋)
 # 의존: rclpy, dsr_msgs2, sensor_msgs, std_msgs, rcl_interfaces
 # -------------------------------------------------------------
@@ -64,6 +65,8 @@ from dsr_msgs2.srv import (
     GetCurrentVelx,
     MoveStop,
     Jog,
+    MoveLine,
+    MoveJoint,
     SetCtrlBoxDigitalOutput,
 )
 
@@ -81,7 +84,23 @@ LINK_WINDOW = 100            # 링크 품질(hz/latency/loss) 계산 표본 수
 LOG_MAX_LINES = 2000         # 로그 링버퍼 상한 (무한 append 금지)
 MAX_JOG_SPEED_PCT = 20.0     # UI에서 낼 수 있는 최대 jog 속도 [%] 하드 리밋
 DR_BASE = 0                  # get_current_velx/posx, jog의 기준 좌표계
+DR_TOOL = 1                  # move_task의 회전축(A/B/C)이 쓰는 기준 좌표계
 JOG_AXIS_TASK_X = 6          # Jog.srv: 0~5 = J1~J6, 6~11 = X,Y,Z,rx,ry,rz
+
+# MoveLine/MoveJoint.srv mode: 0=ABS, 1=REL (DSR_ROBOT2 DR_MV_MOD_ABS/REL과 동일,
+# system_monitor는 dsr_msgs2 서비스만 쓰고 DSR_ROBOT2는 import하지 않으므로
+# 상수를 직접 박아둔다 — robot.py의 apply_motion_defaults()가 같은 값을 씀)
+MOVE_MODE_REL = 1
+# web_ui 관리자 화면의 1회성 상대이동(move_task/move_joint6) 하드 리밋.
+# 큰 값을 잘못 눌러도 한 번에 크게 움직이지 않게 — jog(MAX_JOG_SPEED_PCT)와
+# 같은 취지의 별도 캡(단위가 mm/deg라 %와 다름).
+MAX_MOVE_TASK_DISTANCE_MM = 50.0
+MAX_MOVE_TASK_ANGLE_DEG = 30.0
+MAX_MOVE_TASK_LINEAR_VEL_MM_S = 100.0
+MAX_MOVE_TASK_ANGULAR_VEL_DEG_S = 30.0
+MOVE_TASK_ACC = [300.0, 80.0]         # [선가속도 mm/s^2, 각가속도 deg/s^2] — 고정값
+MAX_JOINT6_DELTA_DEG = 30.0
+JOINT6_VEL_DEG_S, JOINT6_ACC_DEG_S2 = 30.0, 60.0
 
 # MoveStop.srv stop_mode
 STOP_QSTOP_STO = 0           # STO 포함 급정지 — 소프트 E-Stop에 사용
@@ -252,6 +271,8 @@ class SystemMonitor(Node):
             "velx": self.create_client(GetCurrentVelx, f"{ns}/aux_control/get_current_velx"),
             "stop": self.create_client(MoveStop, f"{ns}/motion/move_stop"),
             "jog": self.create_client(Jog, f"{ns}/motion/jog"),
+            "move_line": self.create_client(MoveLine, f"{ns}/motion/move_line"),
+            "move_joint": self.create_client(MoveJoint, f"{ns}/motion/move_joint"),
             "do": self.create_client(
                 SetCtrlBoxDigitalOutput, f"{ns}/io/set_ctrl_box_digital_output"),
         }
@@ -328,6 +349,10 @@ class SystemMonitor(Node):
             "jog": lambda: self.jog(payload.get("axis", 0), payload.get("speed", 0.0)),
             "jog_stop": lambda: self.jog_stop(payload.get("axis", 0)),
             "gripper": lambda: self.gripper(payload.get("preset", "")),
+            "move_task": lambda: self.move_task(
+                payload.get("axis", 0), payload.get("distance", 0.0),
+                payload.get("linear_speed", MAX_MOVE_TASK_LINEAR_VEL_MM_S)),
+            "move_joint6": lambda: self.move_joint6(payload.get("delta", 0.0)),
         }
         action = actions.get(cmd)
         if action is None:
@@ -508,6 +533,47 @@ class SystemMonitor(Node):
         for pin, bit in zip(GRIPPER_DO_PINS, combo):
             self._call("do", SetCtrlBoxDigitalOutput.Request(
                 index=pin, value=DO_ON if bit else DO_OFF), lambda r: None)
+
+    def move_task(self, axis, distance, linear_speed):
+        """web_ui 관리자 화면의 1회성 상대이동. axis 0~2=X/Y/Z(DR_BASE 병진),
+        axis 3~5=A/B/C(DR_TOOL 회전). 큰 값을 눌러도 한 번에 크게 움직이지
+        않도록 거리·속도를 하드 캡한다 (MAX_MOVE_TASK_*).
+
+        UNVERIFIED: web_ui의 tcp_offset(피벗 오프셋 회전) 보상은 구현하지
+        않았다 — 검증 안 된 API/수학으로 실기 회전을 왜곡시키는 위험을 피하려고
+        단순 TCP 프레임 상대회전만 낸다. README §미검증 참고.
+        """
+        if not self._guard("move_task"):
+            return
+        axis = int(axis)
+        if axis not in range(6):
+            self._log("WARN", f"move_task: axis 범위 밖 {axis}")
+            return
+        is_rotation = axis >= 3
+        cap = MAX_MOVE_TASK_ANGLE_DEG if is_rotation else MAX_MOVE_TASK_DISTANCE_MM
+        step = max(-cap, min(cap, float(distance)))
+        speed_cap = (MAX_MOVE_TASK_ANGULAR_VEL_DEG_S
+                     if is_rotation else MAX_MOVE_TASK_LINEAR_VEL_MM_S)
+        speed = max(0.1, min(speed_cap, float(linear_speed)))
+
+        pos = [0.0] * 6
+        pos[axis] = step
+        ref = DR_TOOL if is_rotation else DR_BASE
+        self._log("INFO", f"move_task axis={axis} distance={step:+.2f} "
+                          f"speed={speed:.1f} ref={'TOOL' if is_rotation else 'BASE'}")
+        self._call("move_line", MoveLine.Request(
+            pos=pos, vel=[speed, speed], acc=MOVE_TASK_ACC,
+            ref=ref, mode=MOVE_MODE_REL), lambda r: None)
+
+    def move_joint6(self, delta):
+        """web_ui 관리자 화면의 J6 단독 상대 회전."""
+        if not self._guard("move_joint6"):
+            return
+        step = max(-MAX_JOINT6_DELTA_DEG, min(MAX_JOINT6_DELTA_DEG, float(delta)))
+        self._log("INFO", f"move_joint6 delta={step:+.2f}")
+        self._call("move_joint", MoveJoint.Request(
+            pos=[0.0, 0.0, 0.0, 0.0, 0.0, step], vel=JOINT6_VEL_DEG_S,
+            acc=JOINT6_ACC_DEG_S2, mode=MOVE_MODE_REL), lambda r: None)
 
 
 def main(args=None):

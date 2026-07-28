@@ -25,6 +25,8 @@ FLOW = [
     "SELECT_BEAN", "BEAN_DROP",                                  # 1단계 원두
     "SELECT_GRIND", "GRINDING",                                  # 2단계 그라인딩
     "BOTTLE_PICK", "BOTTLE_MOVE", "WAIT_TAP", "BOTTLE_RETURN",   # 3단계 운반
+    "HAND_DRIP",                                                  # 4단계 핸드드립
+    "FINAL_POUR",                                                 # 5단계 최종 붓기
     "DONE",
 ]
 
