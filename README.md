@@ -10,10 +10,10 @@ Doosan **M0609** 협동로봇과 **OnRobot RG2** 그리퍼로 핸드드립 커�
 
 | 항목 | 내용 |
 |:---|:---|
-| 로봇 제어 노드 | `src/rokey/rokey/coffee_system.py` |
-| 웹 UI · 브릿지 | `src/rokey/rokey/web_ui.py` |
-| 상태 모니터 | `src/rokey/rokey/monitor_pjt/system_monitor.py` |
-| ROS2 패키지명 | `rokey` |
+| 로봇 제어 노드 | `coffee_system.py` |
+| 웹 UI · 브릿지 | `web_ui.py` |
+| 상태 모니터 | `monitor_pjt/system_monitor.py` |
+| ROS2 패키지명 |
 | 워크스페이스 | `~/ws_cobot_pjt/ws_dsr` |
 
 ---
@@ -111,14 +111,10 @@ Doosan **M0609** 협동로봇과 **OnRobot RG2** 그리퍼로 핸드드립 커�
 * 관리자 화면: 소프트 E-Stop, Jog(J1~J6 / XYZ·RxRyRz), AUTO↔MANUAL 전환, 그리퍼 수동 개폐, 이벤트 로그 스트리밍(최대 300줄)
 
 <p align="center">
-  <img src="./src/rokey/rokey/web_ui_screenshots/s01_bean_select.png" alt="원두 선택 화면" width="400">
-  <img src="./src/rokey/rokey/web_ui_screenshots/s06_spiral_pour.png" alt="스파이럴 드립 화면" width="400">
+  <img src="./images/s01_bean_select.png" alt="원두 선택 화면" width="300" height="320">
+  <img src="./images/stage_test_page.png" alt="단계별 테스트 화면" width="300" height="320">
+  <img src="./images/admin_page.png" alt="관리자 대시보드" width="300" height="320">
 </p>
-<p align="center">
-  <img src="./src/rokey/rokey/web_ui_screenshots/admin_page.png" alt="관리자 대시보드" width="400">
-  <img src="./src/rokey/rokey/web_ui_screenshots/s10_grip_failure.png" alt="파지 실패 복구 화면" width="400">
-</p>
-
 ---
 
 ## 2. 🎨 시스템 설계 및 플로우 차트
@@ -243,7 +239,7 @@ pip3 install -r requirements.txt
 > `pymodbus`는 `onrobot_rg_control/setup.py` 기준 `3.6.9`입니다.
 > 워크스페이스 초기 안내 문서에는 `3.3.2`로 되어 있어, 드라이버 실행 중 Modbus 오류가 나면 두 버전을 교차 확인하세요.
 
-### 5-3. ROS 2 패키지 의존성 (`rokey/package.xml`)
+### 5-3. ROS 2 패키지 의존package.xml`)
 
 | 구분 | 패키지 |
 |:---|:---|
@@ -315,7 +311,7 @@ ros2 topic echo /dsr01/joint_states --once
 
 ```bash
 source ~/ws_cobot_pjt/ws_dsr/install/setup.bash
-ros2 run rokey coffee_system
+ros2 coffee_system
 ```
 
 기동 시 `motion/move_joint` 서비스가 매칭될 때까지 `컨트롤러 서비스 연결 대기 중...` 로그를 반복 출력합니다.
@@ -329,7 +325,7 @@ ros2 run rokey coffee_system
 
 ```bash
 source ~/ws_cobot_pjt/ws_dsr/install/setup.bash
-ros2 run rokey web_ui
+ros2 web_ui
 # → Uvicorn running on http://0.0.0.0:8000
 ```
 
@@ -430,17 +426,17 @@ DooSan_Robotics_Cobot_Project/
 ├── requirements.txt
 ├── images/                              # README 이미지
 └── src/
-    ├── rokey/                           # ★ 본 프로젝트 패키지
+                               # ★ 본 프로젝트 패키지
     │   ├── package.xml
     │   ├── setup.py
-    │   └── rokey/
+    │   
     │       ├── coffee_system.py         # ★ 로봇 제어 메인 노드 (공정 5단계 + 예외 복구)
     │       ├── web_ui.py                # ★ FastAPI 웹 UI · ROS 브릿지
     │       ├── monitor_pjt/
     │       │   ├── system_monitor.py    # 관리자용 상태 모니터 노드
     │       │   ├── snapshot.py          # 상태 스냅샷 dataclass
     │       │   └── process_state.py     # 공정 상태 규약
-    │       └── web_ui_screenshots/      # UI 화면 캡처
+    │       └── images/      # UI 화면 캡처
     ├── doosan-robot2/                   # Doosan ROS2 드라이버 (외부)
     ├── onrobot-ros2/                    # OnRobot RG2 드라이버 (외부)
     └── rg2/                             # m0609_rg2_bringup / moveit (외부)
