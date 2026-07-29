@@ -245,7 +245,45 @@ __all__ = ["main"]
   <img src="./images/flow_chart.png" alt="플로우 차트" width="880">
 </p>
 
-* *설명: 주문 입력(①~③)부터 스푼 파지·원두 투입(⑤~⑧), 그라인딩(⑨~⑫), 드리퍼 투입(⑬~⑮), 물 붓기(⑯~⑱), 서빙(⑲~⑳)까지 20단계 전체 프로세스입니다.*
+* *설명: `coffee/app.py` — `main()` 상태 머신 (노드 `dsr01/m0609_coffee_system_single_tilt_v2`)의 코드 레벨 흐름도입니다.*
+
+**① 기동 시퀀스 (파랑)**
+`rclpy.init()` → `create_node(namespace='dsr01')` → `DR_init.__dsr__node = node` 설정 후 `DSR_ROBOT2` import →
+`motion/move_joint` `wait_for_service()` 루프로 **DDS discovery 완료 대기** → `CoffeeControlBridge`(별도 노드+Executor) 기동 및
+`GripMonitor` · `StatusReporter` · `PhysicalButtonInput` 생성 → `guarded_motion()`으로 `movej`/`movel`/`movec`/`movesx`/`amovel`/`move_periodic` 래핑.
+
+**② 입력 대기 분기**
+`TEST_READY` 발행(`set_busy(False)` · `reset_order_state()`) 후 `wait_for_button_or_command()`가 두 입력원을 동시에 기다립니다.
+
+| 입력원 | 경로 |
+|:---|:---|
+| `source == 'command'` (웹 `/test`) | `execute_test(command)` → `full_sequence` / `bean_drop` / `grinder` / `dripper_in` / `spiral_pour` / `final_drip` / `gripper_open` / `gripper_close` 중 1개 실행 → 정상이면 `TEST_DONE`(progress=100), 예외면 `TEST_ERROR`(screen=9) → `TEST_READY` 복귀 |
+| `source == 'button'` (DI 13~16) | `ensure_tool_tcp()`로 `Tool Weight_gripper` / `GripperDA_v1` 확정 → `BEAN_SELECTED` 발행(원두 종류 확정) → 본 공정 진입 |
+
+**③ 본 공정 (주황 = 로봇 모션 서브루틴)**
+① `bean_drop` → `select_grind_by_button()`(DI13=3 · DI14=5 · DI15=7 · DI16=10 회전, `SELECTION_TIMEOUT_SEC=15s` 초과 시 DI13 자동 선택) →
+② `grinder`(`task_compliance_ctrl` + `set_stiffnessx([1500,1500,2500,150,150,200])`, `amovec`/`check_motion`으로 실시간 회전수 진행률) →
+③ `dripper_in` → ④ `spiral_pour`(`movesx` 내향 스파이럴 r=44 mm, 5회전, 15 s) → ⑤ `final_drip`(mug TCP 기준 J6 기울임 → 저장 회전행렬로 복귀) →
+`WAIT_NEW_ORDER` 발행(progress=100) 후 `buttons.wait_for_button(allowed={13})`으로 무기한 대기, DI 13 입력 시 초기 화면 복귀.
+
+**④ 예외 경로 (빨강 점선)**
+5개 단계는 모두 `run_protected_stage()`로 감싸져 있어 `GripFailureError` / `GripperSignalLostError` 발생 시
+**해당 단계만 처음부터 재실행**합니다. 복구 불가 예외는 상위에서 포착해 `finish_cycle('ERROR')` → `ERROR` 발행(screen=9, `error=f'{type}: {msg}'`) 후 `TEST_READY`로 돌아갑니다.
+`KeyboardInterrupt`는 `executor.shutdown()` → `destroy_node()` → `rclpy.shutdown()` 순으로 정리합니다.
+
+**⑤ 색상 범례**
+
+| 색 | 의미 |
+|:---|:---|
+| 초록 타원 | 시작 / 종료 |
+| 파랑 사각 | 일반 처리 |
+| 주황 사각 | 로봇 모션 서브루틴 |
+| 보라 사각 | `/coffee_system/status` 상태 발행 지점 |
+| 빨강 | 예외 / 오류 경로 |
+
+> 교시 좌표는 `System.drvar` 원본 기준(`System_spoon_j/l`, `System_grinder_j/l`, `System_handle_j/l`, `System_bottle_j_1/j_2/l/l2`,
+> `System_drip_j/l`, `System_home`, `System_pot_grip`, `Pour_start_joint`, `System_fitter_j`, `System_filtter_l/l2`, `System_mug_j/l`, `System_final_l`)이며,
+> **비전/외부 센서 없이 전량 고정 교시 좌표 기반**으로 동작합니다.
 
 ### 3-3. 워크스페이스 배치도 (Workcell Layout)
 
